@@ -1,0 +1,978 @@
+/*
+ * Copyright 2026 Bad Monkey, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package ai.badmonkey.agentspaces.springai.agent;
+
+import ai.badmonkey.agentspaces.agent.AgentBinder;
+import ai.badmonkey.agentspaces.agent.AgentSpaces;
+import ai.badmonkey.agentspaces.agent.TakeContext;
+import ai.badmonkey.agentspaces.agent.Tagged;
+import ai.badmonkey.agentspaces.agent.spi.TypedTake;
+import ai.badmonkey.agentspaces.agent.spi.TypedTakes;
+import ai.badmonkey.agentspaces.api.ad.AgentCard;
+import ai.badmonkey.agentspaces.api.ad.CardAction;
+import ai.badmonkey.agentspaces.api.space.Space;
+import ai.badmonkey.agentspaces.common.id.AgentId;
+import ai.badmonkey.agentspaces.common.id.PeerId;
+import org.springframework.ai.agent.Agent;
+import org.springframework.ai.agent.AgentRunResult;
+import org.springframework.ai.agent.ExecutionContext;
+import org.springframework.ai.agent.ExecutionPipeline;
+import org.springframework.ai.agent.Feature;
+import org.springframework.ai.agent.InteractionRequiredException;
+import org.springframework.ai.agent.RunException;
+import org.springframework.ai.agent.RunHook;
+import org.springframework.ai.agent.RunIdentification;
+import org.springframework.ai.agent.checkpoint.CheckpointFeature;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+/**
+ * Serves Spring AI Agent agents on the fleet (srad/agentspaces-springai-agent.md §3.2, §3.3, §3.9, SAA-S-01 to S-09,
+ * SAA-K-01 to K-09): each as a crash-safe take worker and a function on its own card, so a fleet agent, a Python or
+ * TypeScript client, or a flow can call it. A replica that dies mid-run loses its lease; another takes the task and,
+ * from its checkpoint, continues after the last completed step.
+ *
+ * <p>Per taken entry: the run id is {@code <serving>:<entry id>}, so a re-take on any replica derives the same id,
+ * which is what checkpoints key on; the session id is the input's {@code aspace.session} tag. When the run has a
+ * checkpoint, this build's compatibility with it is checked first (§3.9): an incompatible build writes an
+ * {@link AgentLapse} and lets its take lapse, and the run ends with {@link AgentFailed} after
+ * {@code incompatible-attempts} lapses, never restarting from its input. The user's agent runs inside a
+ * {@link ServedAgent} carrying {@link FleetLeaseFeature}, {@link CheckpointFeature} over a
+ * {@link SpaceCheckpointStore}, and any further features. Outcomes follow the binder's semantics: an output of the
+ * serving's type is written with the caller's {@code aspace.reply}, {@code aspace.session} and {@code a2a.task} tags
+ * copied (through {@link Tagged}); a failure lets the lease lapse, until {@code max-attempts} failures of the run on
+ * this replica, when {@link AgentFailed} answers; an output of another type, or an interrupt (served from phase 6),
+ * answers {@link AgentFailed} at once; a {@code null} output completes with nothing written.
+ *
+ * <p><b>Experimental</b>, as Spring AI Agent is.
+ */
+public final class FleetAgentServer {
+
+    /** The card meta key naming the framework. */
+    public static final String FRAMEWORK = "framework";
+    /** Tags an input may carry that its result carries back. */
+    public static final List<String> REPLY_TAGS = List.of(FleetAgent.REPLY_TAG, "aspace.session", "a2a.task",
+            FleetAgent.CORRELATION_TAG, "a2a.caller");
+
+    private static final System.Logger LOG = System.getLogger(FleetAgentServer.class.getName());
+    private static final ThreadLocal<Integer> ATTEMPT = new ThreadLocal<>();
+
+    private final AgentSpaces.GroupContext group;
+    private final List<Supplier<Feature>> features = new ArrayList<>();
+    private final Map<String, Integer> attempts = new ConcurrentHashMap<>();
+    private final Map<String, Integer> resumeFailures = new ConcurrentHashMap<>();
+    private volatile CheckpointSettings checkpoints = CheckpointSettings.defaults();
+    private volatile org.springframework.ai.session.SessionService sessions;
+    private final List<SpaceCheckpointStore> stores = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final java.util.concurrent.atomic.AtomicLong runs = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong resumes = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong resumesAcrossBuilds = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lapses = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong failedAnswers = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong interrupted = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong answered = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong forgedDecisions = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong refusedAnswers = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lateCheckpoints = new java.util.concurrent.atomic.AtomicLong();
+    private final Map<String, Serving<?, ?>> servings = new ConcurrentHashMap<>();
+    /** The runs this replica is executing: the thread to interrupt on a cancel, and the A2A task that started each. */
+    private final Map<String, Active> active = new ConcurrentHashMap<>();
+    private final Map<String, String> cancelledBy = new ConcurrentHashMap<>();
+
+    private record Active(Thread thread, String taskId, String serving) {
+    }
+    private volatile ai.badmonkey.agentspaces.connect.hitl.HitlClient.Trust deskTrust =
+            ai.badmonkey.agentspaces.connect.hitl.HitlClient.Trust.openCore();
+
+    /** One serving's parts, kept so {@link #serve} can start its resume take and its desk watch. */
+    private record Serving<I, O>(ServedAgent<I, O> served, AgentServing serving,
+                                 CheckpointCompatibility compatibility, SpaceCheckpointStore store,
+                                 InterruptBridge bridge, Space space, ClassLoader loader) {
+    }
+
+    /**
+     * What this server's served agents have done (SAA-O-03), for meters and operators.
+     *
+     * @param runs                 runs started, resumes included
+     * @param resumes              runs resumed from a checkpoint
+     * @param resumesAcrossBuilds  resumes of a checkpoint another build (another fingerprint) wrote
+     * @param lapses               takes let lapse because this build could not continue the run
+     * @param failedAnswers        runs answered with {@link AgentFailed}
+     * @param checkpointWrites     checkpoints written
+     * @param checkpointBytes      checkpoint bytes written
+     * @param untrustedCheckpoints checkpoints ignored for an untrusted writer
+     * @param interrupts           runs that stopped for an answer (SAA-H-01)
+     * @param answers              interrupted runs resumed with an answer (SAA-H-03)
+     * @param forgedDecisions      desk decisions ignored for a writer other than the desk's issuer (SAA-H-02)
+     * @param refusedAnswers       answers refused for not decoding to the interrupt's type; the run keeps waiting
+     * @param lateCheckpoints      answers left to lapse because the run's checkpoint had not arrived (SAA-Q-REL-04)
+     */
+    public record Stats(long runs, long resumes, long resumesAcrossBuilds, long lapses, long failedAnswers,
+                        long checkpointWrites, long checkpointBytes, long untrustedCheckpoints, long interrupts,
+                        long answers, long forgedDecisions, long refusedAnswers, long lateCheckpoints) {
+    }
+
+    /** A snapshot of the counters. */
+    public Stats stats() {
+        return new Stats(runs.get(), resumes.get(), resumesAcrossBuilds.get(), lapses.get(), failedAnswers.get(),
+                stores.stream().mapToLong(st -> st.writes.get()).sum(),
+                stores.stream().mapToLong(st -> st.bytes.get()).sum(),
+                stores.stream().mapToLong(st -> st.untrusted.get()).sum(), interrupted.get(), answered.get(),
+                forgedDecisions.get(), refusedAnswers.get(), lateCheckpoints.get());
+    }
+
+    /**
+     * A server binding into one group.
+     *
+     * @param group the group whose spaces the served agents take from
+     */
+    public FleetAgentServer(AgentSpaces.GroupContext group) {
+        this.group = Objects.requireNonNull(group, "group");
+    }
+
+    /**
+     * Adds a feature every served agent runs with, beside the lease and checkpoint features; one instance per agent.
+     *
+     * @param feature makes the feature
+     * @return this server
+     */
+    public FleetAgentServer feature(Supplier<Feature> feature) {
+        features.add(Objects.requireNonNull(feature, "feature"));
+        return this;
+    }
+
+    /**
+     * Session memory for agents served from now on (srad/agentspaces-springai-agent.md SAA-M-04): a serving with
+     * {@code session=entry} runs Spring AI Agent's {@code SessionFeature} over this service, keyed by the run's session
+     * id, so every replica serving the agent reads the same conversation, and a run that fails over between turns
+     * keeps it. Needs {@code spring-ai-agent-session} on the classpath.
+     *
+     * @param service the session service, normally over {@code SpaceSessionRepository}; null for none
+     * @return this server
+     */
+    public FleetAgentServer sessions(org.springframework.ai.session.SessionService service) {
+        this.sessions = service;
+        return this;
+    }
+
+    /**
+     * Which desk issuers a {@code #name} interrupt desk may resolve to (hitl.md §3.4): pinned issuers, or a platform's
+     * proof. The open core's default trusts a {@code #name} only in a group that is not open; a full card id names one
+     * issuer's desk always.
+     *
+     * @param trust the trust
+     * @return this server
+     */
+    public FleetAgentServer deskTrust(ai.badmonkey.agentspaces.connect.hitl.HitlClient.Trust trust) {
+        this.deskTrust = Objects.requireNonNull(trust, "trust");
+        return this;
+    }
+
+    /**
+     * Where and how agents served from now on keep checkpoints.
+     *
+     * @param settings the settings
+     * @return this server
+     */
+    public FleetAgentServer checkpoints(CheckpointSettings settings) {
+        this.checkpoints = Objects.requireNonNull(settings, "settings");
+        return this;
+    }
+
+    /**
+     * Serves an agent as a function on its own card.
+     *
+     * @param agent   the agent
+     * @param serving how
+     * @return the binding; closing it stops serving
+     */
+    public <I, O> AgentBinder.Bound serve(Agent<I, O> agent, AgentServing serving) {
+        AgentBinder.Bound bound = group.bindTakes(takesFor(agent, serving));
+        Serving<?, ?> parts = servings.get(serving.name());
+        if (parts != null && parts.store() != null) {
+            parts.bridge().start(bound::isRunning);
+            Thread.ofVirtual().name("agent-resume-" + serving.name()).start(() -> resumeLoop(parts, bound));
+            watchCancels(parts, bound);
+        }
+        LOG.log(System.Logger.Level.INFO, "serving Spring AI Agent '" + serving.name() + "' ("
+                + serving.inputType().getSimpleName() + " -> " + serving.outputType().getSimpleName() + ") in "
+                + (serving.space().isEmpty() ? "the group's space" : "'" + serving.space() + "'")
+                + (serving.checkpoint() ? ", checkpointing in '" + checkpoints.space() + "'" : ", without checkpoints"));
+        return bound;
+    }
+
+    /**
+     * The typed takes that serve an agent: what {@link #serve} binds, and what a flow's catalogue holds, so a flow
+     * manifest can place the agent as a stage (SAA-S-08).
+     *
+     * @param agent   the agent
+     * @param serving how
+     * @return the bindable
+     */
+    public <I, O> TypedTakes takesFor(Agent<I, O> agent, AgentServing serving) {
+        Objects.requireNonNull(agent, "agent");
+        Objects.requireNonNull(serving, "serving");
+        String saa = springAiAgentVersion();
+        CheckpointCompatibility compatibility = new CheckpointCompatibility(serving.name(), agent, serving.version(),
+                serving.compatibleFrom(), saa);
+        SpaceCheckpointStore store = null;
+        if (serving.checkpoint()) {
+            Space space;
+            try {
+                space = group.space(checkpoints.space());
+            } catch (IllegalArgumentException e) {
+                throw new IllegalStateException("serving '" + serving.name() + "' checkpoints into '"
+                        + checkpoints.space() + "', which group '" + group.name() + "' has not opened: set"
+                        + " agentspaces.springai.agent.checkpoint.space to one of its spaces, or turn checkpoints off"
+                        + " for the serving", e);
+            }
+            store = new SpaceCheckpointStore(space, serving.name(), compatibility.fingerprint(), serving.version(), saa,
+                    compatibility::schemaOf, trustedWriters(serving.name()), checkpoints.lease(), checkpoints.maxBytes());
+            stores.add(store);
+        }
+        ExecutionPipeline.Builder pipeline = ExecutionPipeline.builder();
+        pipeline.installHook(new AttemptHook());
+        new FleetLeaseFeature().install(pipeline);
+        new FleetObservationFeature(group.binder().instrumentation(), serving.name()).install(pipeline);
+        if (store != null) {
+            new CheckpointFeature(store).install(pipeline);
+        }
+        if (sessions != null && serving.session().equals("entry")) {
+            Sessions.install(pipeline, sessions);
+        }
+        features.forEach(f -> f.get().install(pipeline));
+        ServedAgent<I, O> served = new ServedAgent<>(agent, serving.name(), pipeline.build());
+        String description = serving.description().isEmpty() && agent.getDescription() != null
+                ? agent.getDescription() : serving.description();
+        Space servingSpace = servingSpace(serving);
+        InterruptBridge bridge = new InterruptBridge(group, serving, compatibility,
+                store == null ? servingSpace : group.space(checkpoints.space()), servingSpace,
+                checkpoints.interruptedLease(), deskTrust, forgedDecisions, refusedAnswers)
+                .writers(trustedWriters(serving.name()));
+        Serving<I, O> parts = new Serving<>(served, serving, compatibility, store, bridge, servingSpace,
+                agent.getClass().getClassLoader());
+        Serving<?, ?> previous = servings.put(serving.name(), parts);
+        if (previous != null) {
+            previous.bridge().close();
+        }
+        TypedTake take = new TypedTake(serving.name(), serving.inputType(), serving.outputType(), serving.space(),
+                serving.lease().toString(), "1s", serving.concurrency(), description, CardAction.EMBABEL_ACTION, true,
+                List.of(), List.of(), "", (entry, context) -> run(parts, entry, context));
+        return new TypedTakes(serving.name(), description, List.of(), meta(serving, compatibility), List.of(take));
+    }
+
+    @SuppressWarnings("unchecked")
+    private <I, O> Object run(Serving<I, O> parts, Object entry, TakeContext context) {
+        ServedAgent<I, O> served = parts.served();
+        AgentServing serving = parts.serving();
+        CheckpointCompatibility compatibility = parts.compatibility();
+        SpaceCheckpointStore store = parts.store();
+        Map<String, String> inputTags = context.taken().tags();
+        String runId = serving.name() + ":" + context.entryId();
+        String sessionId = serving.session().equals("entry") && inputTags.containsKey("aspace.session")
+                ? inputTags.get("aspace.session") : runId;
+        Map<String, String> replyTags = replyTags(inputTags);
+        RunIdentification id = new RunIdentification(sessionId, runId);
+        int attempt = 1;
+        runs.incrementAndGet();
+        if (store != null) {
+            Optional<AgentCheckpoint> checkpoint = store.latest(runId);
+            if (checkpoint.isPresent()) {
+                Optional<String> refusal = compatibility.refuse(checkpoint.get());
+                if (refusal.isPresent()) {
+                    return lapse(serving, store, checkpoint.get(), refusal.get(), replyTags);
+                }
+                attempt = checkpoint.get().attempt() + 1;
+                resumes.incrementAndGet();
+                if (!checkpoint.get().fingerprint().equals(compatibility.fingerprint())) {
+                    resumesAcrossBuilds.incrementAndGet();
+                }
+                LOG.log(System.Logger.Level.INFO, runId + ": resuming attempt " + attempt + " after "
+                        + checkpoint.get().resumePath() + " (seq " + checkpoint.get().seq() + ", version "
+                        + checkpoint.get().agentVersion() + ", fingerprint " + checkpoint.get().fingerprint() + ")");
+            }
+            store.beginRun(runId, attempt);
+        }
+        Optional<String> cuedBy = pendingCancel(parts, runId, inputTags.getOrDefault(TASK_TAG, ""));
+        if (cuedBy.isPresent()) {
+            // cancelled while no replica ran it (between replicas, or before it started)
+            return canceled(parts, id, replyTags, cuedBy.get());
+        }
+        ATTEMPT.set(attempt);
+        active.put(runId, new Active(Thread.currentThread(), inputTags.getOrDefault(TASK_TAG, ""), serving.name()));
+        try {
+            AgentRunResult<O> result = served.result((I) entry, id);
+            attempts.remove(runId);
+            Object output = result.output();
+            if (output == null) {
+                return null;
+            }
+            if (!serving.outputType().isInstance(output)) {
+                return failed(serving, runId, replyTags, "the agent returned a " + output.getClass().getName()
+                        + ", not the serving's " + serving.outputType().getName());
+            }
+            return replyTags.isEmpty() ? output : Tagged.of(output, replyTags);
+        } catch (InteractionRequiredException e) {
+            attempts.remove(runId);
+            return interrupt(parts, e, runId, sessionId, replyTags, inputTags.getOrDefault(CALLER_TAG, ""));
+        } catch (RunException e) {
+            String by = cancelledBy.remove(runId);
+            if (by != null) {
+                attempts.remove(runId);
+                Thread.interrupted(); // the cancel's interrupt is spent
+                return canceled(parts, id, replyTags, by);
+            }
+            int failures = attempts.merge(runId, 1, Integer::sum);
+            if (failures >= serving.maxAttempts()) {
+                attempts.remove(runId);
+                if (store != null) {
+                    store.delete(id);
+                }
+                return failed(serving, runId, replyTags, "failed " + failures + " time(s): " + rootMessage(e));
+            }
+            LOG.log(System.Logger.Level.WARNING, runId + ": attempt " + failures + " of " + serving.maxAttempts()
+                    + " failed; the lease lapses and the run resumes from its checkpoint", e);
+            throw e;
+        } catch (RuntimeException e) {
+            // a cancel's interrupt can surface outside the run's own failure (a wait on another thread)
+            String by = cancelledBy.remove(runId);
+            if (by != null) {
+                attempts.remove(runId);
+                Thread.interrupted();
+                return canceled(parts, id, replyTags, by);
+            }
+            throw e;
+        } finally {
+            deactivate(runId);
+            ATTEMPT.remove();
+        }
+    }
+
+    /** The tag naming the A2A task an entry or result belongs to. */
+    static final String TASK_TAG = "a2a.task";
+    /** The tag naming the A2A task's authenticated caller. */
+    static final String CALLER_TAG = "a2a.caller";
+
+    private Object interrupt(Serving<?, ?> parts, InteractionRequiredException e, String runId, String sessionId,
+                             Map<String, String> replyTags, String caller) {
+        interrupted.incrementAndGet();
+        Tagged<?> answer = parts.bridge().interrupted(e, runId, sessionId, replyTags, parts.store(), caller);
+        if (answer.entry() instanceof AgentFailed) {
+            failedAnswers.incrementAndGet();
+        }
+        return answer;
+    }
+
+    /**
+     * Takes this serving's {@link AgentResume}s until its binding stops (SAA-H-03): any replica serving the agent may
+     * take one, load the run's checkpoint and continue it.
+     */
+    private void resumeLoop(Serving<?, ?> parts, AgentBinder.Bound bound) {
+        ai.badmonkey.agentspaces.api.space.Template<AgentResume> resumes = ai.badmonkey.agentspaces.api.space.Template
+                .of(AgentResume.class).where("agent", ai.badmonkey.agentspaces.api.space.Matchers.eq(
+                        parts.serving().name()));
+        ai.badmonkey.agentspaces.api.space.Lease lease =
+                ai.badmonkey.agentspaces.api.space.Lease.of(parts.serving().lease());
+        try {
+            while (bound.isRunning()) {
+                Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume>> taken;
+                try {
+                    taken = parts.space().take(resumes, lease, java.time.Duration.ofSeconds(1));
+                } catch (RuntimeException e) {
+                    if (!bound.isRunning()) {
+                        return;
+                    }
+                    LOG.log(System.Logger.Level.DEBUG, parts.serving().name() + ": resume take failed", e);
+                    continue;
+                }
+                if (taken.isPresent()) {
+                    if (!bound.isRunning()) {
+                        // taken while the serving stopped: offer the answer again at once, for another replica
+                        parts.space().complete(taken.get(), taken.get().entry(),
+                                ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofMinutes(10)),
+                                taken.get().tags() == null ? Map.of() : taken.get().tags());
+                        return;
+                    }
+                    try {
+                        resume(parts, taken.get());
+                    } catch (RuntimeException e) {
+                        // one answer's trouble must not stop this replica taking answers: its take lapses
+                        LOG.log(System.Logger.Level.WARNING, parts.serving().name() + ": an answer could not be"
+                                + " handled; its take lapses and it is tried again", e);
+                    }
+                }
+            }
+        } finally {
+            parts.bridge().close();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private <I, O> void resume(Serving<I, O> parts, ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume> taken) {
+        AgentServing serving = parts.serving();
+        SpaceCheckpointStore store = parts.store();
+        AgentResume resume = taken.entry();
+        String runId = resume.runId();
+        Map<String, String> resumeTags = replyTags(taken.tags() == null ? Map.of() : taken.tags());
+        // The answer claims the interrupt: one answer resumes the run, and a second, while or after it does, is stale.
+        // The answer may reach this replica before the interrupt and its checkpoint do (they replicate in another
+        // space), so the claim and the checkpoint wait up to the load timeout (SAA-Q-REL-04).
+        Space interrupts = group.space(checkpoints.space());
+        java.time.Duration wait = loadWait(serving);
+        long deadline = System.nanoTime() + wait.toNanos();
+        ai.badmonkey.agentspaces.api.space.Template<AgentInterrupt> ofRun = ai.badmonkey.agentspaces.api.space
+                .Template.of(AgentInterrupt.class).where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(runId));
+        // Only an interrupt a replica of the serving wrote is believed (its answer type picks the class an answer
+        // decodes to): read the trusted copies, then claim one of them.
+        interrupts.read(ofRun, wait);
+        List<AgentInterrupt> believed = parts.bridge().trusted(ofRun);
+        long left = Math.max(0, deadline - System.nanoTime());
+        Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentInterrupt>> claim = believed.isEmpty()
+                ? Optional.empty() : interrupts.take(ofRun,
+                        ai.badmonkey.agentspaces.api.space.Lease.of(serving.lease()), java.time.Duration.ofNanos(left));
+        if (claim.isPresent() && !believed.contains(claim.get().entry())) {
+            completeQuietly(interrupts, claim.get()); // a forged copy: removed, and this answer is tried again
+            forgedDecisions.incrementAndGet();
+            return;
+        }
+        Optional<AgentInterrupt> interrupt = claim.map(ai.badmonkey.agentspaces.api.space.TakenEntry::entry);
+        Map<String, String> tags = !resumeTags.isEmpty() ? resumeTags
+                : interrupt.map(AgentInterrupt::replyTags).orElse(Map.of());
+        Optional<AgentCheckpoint> checkpoint = claim.isPresent()
+                ? awaitInterrupted(interrupts, store, runId, deadline) : store.latest(runId);
+        if (claim.isPresent() && !isInterrupted(checkpoint)) {
+            // The run waits for this answer, but its interrupted checkpoint has not arrived: give the interrupt back
+            // and let the answer's take lapse, so a later attempt, here or on another replica, finds both.
+            giveBack(interrupts, claim.get(), runId, serving);
+            lateCheckpoints.incrementAndGet();
+            LOG.log(System.Logger.Level.WARNING, runId + ": an answer arrived before the run's checkpoint (waited "
+                    + wait + "); its take lapses so a later attempt finds the checkpoint");
+            return;
+        }
+        if (interrupt.isEmpty() && isInterrupted(checkpoint)) {
+            // The run still waits at its question, and another answer holds the interrupt: resuming it now, or on a
+            // replica that died (its claim lapses within a lease). Let this take lapse; a later attempt finds out.
+            LOG.log(System.Logger.Level.INFO, runId + ": another answer holds the run's question; this answer's"
+                    + " take lapses and is tried again");
+            return;
+        }
+        if (interrupt.isEmpty() && checkpoint.isPresent()) {
+            complete(parts, taken, failed(serving, runId, withoutTask(tags), "a stale answer: the run is not"
+                    + " waiting for one (another answer resumed it)"));
+            return;
+        }
+        if (interrupt.isEmpty() || checkpoint.isEmpty()) {
+            complete(parts, taken, failed(serving, runId, tags, "the run expired: no live checkpoint is waiting for"
+                    + " an answer (an interrupted run lives as long as its desk's question, or "
+                    + checkpoints.interruptedLease() + " without a desk)"));
+            return;
+        }
+        Runnable putBack = () -> giveBack(interrupts, claim.get(), runId, serving);
+        String sessionId = interrupt.get().sessionId().isEmpty() ? runId : interrupt.get().sessionId();
+        RunIdentification id = new RunIdentification(sessionId, runId);
+        String failure = taken.tags() == null ? null : taken.tags().get(InterruptBridge.FAILURE_TAG);
+        boolean deskOnly = !interrupt.get().askId().isEmpty()
+                && (failure != null || !serving.answerFrom().equals("either"));
+        if (deskOnly && !resume.decisionRef().equals(interrupt.get().askId())) {
+            // only the desk's decision, carried by a replica's bridge under the ask's id, answers this run
+            refusedAnswers.incrementAndGet();
+            putBack.run();
+            complete(parts, taken, failed(serving, runId, withoutTask(tags), "only the desk "
+                    + interrupt.get().desk() + " answers this run; the run keeps waiting for its decision"));
+            return;
+        }
+        if (failure != null) {
+            store.delete(id);
+            interrupts.complete(claim.get());
+            retireInterrupted(parts, runId);
+            complete(parts, taken, failed(serving, runId, tags, failure));
+            return;
+        }
+        Object value;
+        try {
+            value = InterruptBridge.decode(interrupt.get(), resume.valueJson(), parts.loader());
+        } catch (IllegalArgumentException e) {
+            refusedAnswers.incrementAndGet();
+            putBack.run();
+            askAgain(parts, interrupt.get(), tags);
+            complete(parts, taken, failed(serving, runId, withoutTask(tags), e.getMessage()
+                    + "; the run keeps waiting for a corrected answer"));
+            return;
+        }
+        Optional<String> refusal = parts.compatibility().refuse(checkpoint.get());
+        if (refusal.isPresent()) {
+            LOG.log(System.Logger.Level.WARNING, runId + ": this build cannot continue the run (" + refusal.get()
+                    + "); leaving its answer to another replica");
+            putBack.run();
+            return; // the take lapses and another replica takes the answer
+        }
+        Optional<String> cuedBy = pendingCancel(parts, runId, tags.getOrDefault(TASK_TAG, ""));
+        if (cuedBy.isPresent()) {
+            completeQuietly(interrupts, claim.get());
+            parts.bridge().cancelAsk(interrupt.get());
+            retireInterrupted(parts, runId);
+            complete(parts, taken, canceled(parts, id, tags, cuedBy.get()));
+            return;
+        }
+        retireInterrupted(parts, runId); // an A2A task waiting for input is working again
+        int attempt = checkpoint.get().attempt() + 1;
+        store.beginRun(runId, attempt);
+        ATTEMPT.set(attempt);
+        TakeContext.bind(new TakeContext(taken, serving.lease(), group.identity().agent(serving.name()),
+                serving.space().isEmpty() ? group.spaceNames().iterator().next() : serving.space()));
+        runs.incrementAndGet();
+        answered.incrementAndGet();
+        active.put(runId, new Active(Thread.currentThread(), tags.getOrDefault(TASK_TAG, ""), serving.name()));
+        Thread keeper = keepClaimed(claim.get(), serving.lease());
+        LOG.log(System.Logger.Level.INFO, runId + ": resuming with an answer"
+                + (resume.decisionRef().isEmpty() ? "" : " from desk ask " + resume.decisionRef()));
+        try {
+            AgentRunResult<O> result = parts.served().resumeResult(id, value);
+            resumeFailures.remove(runId);
+            completeQuietly(interrupts, claim.get());
+            Object output = result.output();
+            if (output != null && !serving.outputType().isInstance(output)) {
+                complete(parts, taken, failed(serving, runId, tags, "the agent returned a "
+                        + output.getClass().getName() + ", not the serving's " + serving.outputType().getName()));
+                return;
+            }
+            complete(parts, taken, output == null ? null : Tagged.of(output, tags));
+        } catch (InteractionRequiredException e) {
+            resumeFailures.remove(runId);
+            completeQuietly(interrupts, claim.get());
+            complete(parts, taken, interrupt(parts, e, runId, sessionId, tags, tags.getOrDefault(CALLER_TAG, "")));
+        } catch (RuntimeException e) {
+            String by = cancelledBy.remove(runId);
+            if (by != null) {
+                resumeFailures.remove(runId);
+                Thread.interrupted();
+                completeQuietly(interrupts, claim.get());
+                complete(parts, taken, canceled(parts, id, tags, by));
+                return;
+            }
+            // Retry only while the run still waits at its question: once a step past it has been saved, the
+            // answer cannot resume it again, and a run that keeps failing ends after max-attempts.
+            boolean stillAsking = isInterrupted(store.latest(runId));
+            int failures = resumeFailures.merge(runId, 1, Integer::sum);
+            if (!stillAsking || failures >= serving.maxAttempts()) {
+                resumeFailures.remove(runId);
+                completeQuietly(interrupts, claim.get());
+                store.delete(id);
+                complete(parts, taken, failed(serving, runId, tags, "resuming the run failed"
+                        + (stillAsking ? " " + failures + " time(s)" : " after it moved past its question")
+                        + ": " + rootMessage(e)));
+                return;
+            }
+            putBack.run();
+            LOG.log(System.Logger.Level.WARNING, runId + ": resuming with an answer failed (" + failures + " of "
+                    + serving.maxAttempts() + "); the answer's take lapses and the run is resumed again", e);
+        } finally {
+            keeper.interrupt();
+            deactivate(runId);
+            TakeContext.unbind();
+            ATTEMPT.remove();
+        }
+    }
+
+    /** Gives a claimed interrupt back for the next answer, for as long as the run's question lives. */
+    private void giveBack(Space interrupts, ai.badmonkey.agentspaces.api.space.TakenEntry<AgentInterrupt> claim,
+                          String runId, AgentServing serving) {
+        AgentInterrupt interrupt = claim.entry();
+        // a desk's question lives as long as the desk was given, when the serving names it (SAA-K-04)
+        java.time.Duration keep = !interrupt.desk().isEmpty() && serving.interruptWithin() != null
+                ? serving.interruptWithin().plus(java.time.Duration.ofMinutes(5)) : checkpoints.interruptedLease();
+        try {
+            interrupts.complete(claim, interrupt, ai.badmonkey.agentspaces.api.space.Lease.of(keep),
+                    Map.of(SpaceCheckpointStore.RUN_TAG, runId));
+        } catch (RuntimeException e) {
+            // the claim lapsed first: the interrupt is back in the space already
+            LOG.log(System.Logger.Level.DEBUG, runId + ": the interrupt's claim had lapsed", e);
+        }
+    }
+
+    private static void completeQuietly(Space space, ai.badmonkey.agentspaces.api.space.TakenEntry<?> claim) {
+        try {
+            space.complete(claim);
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.DEBUG, "a claim had lapsed before it was completed", e);
+        }
+    }
+
+    /** Renews a claim with the run, every third of its lease, until the returned thread is interrupted. */
+    private static Thread keepClaimed(ai.badmonkey.agentspaces.api.space.TakenEntry<?> claim,
+                                     java.time.Duration lease) {
+        return Thread.ofVirtual().name("interrupt-claim").start(() -> {
+            try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    Thread.sleep(lease.dividedBy(3));
+                    claim.renew(lease);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.DEBUG, "an interrupt claim could not be renewed", e);
+            }
+        });
+    }
+
+    /** The question again for an A2A task, after a refused answer took it: the task asks for input again. */
+    private void askAgain(Serving<?, ?> parts, AgentInterrupt interrupt, Map<String, String> tags) {
+        if (!tags.containsKey(TASK_TAG)) {
+            return;
+        }
+        AgentInterrupted again = new AgentInterrupted(interrupt.runId(), interrupt.agent(), interrupt.question(),
+                interrupt.answerType(), interrupt.payloadJson(), interrupt.desk().isEmpty() ? "caller"
+                        : parts.serving().answerFrom(), interrupt.desk());
+        parts.space().write(again, InterruptBridge.resultLease(), tags);
+    }
+
+    /** Reply tags without the A2A task's, for answers that do not end the task (a refusal, a stale answer). */
+    private static Map<String, String> withoutTask(Map<String, String> tags) {
+        Map<String, String> without = new LinkedHashMap<>(tags);
+        without.remove(TASK_TAG);
+        return without;
+    }
+
+    /** How long an answer waits for its run's interrupt and checkpoint: the load timeout, within half the lease. */
+    private java.time.Duration loadWait(AgentServing serving) {
+        java.time.Duration half = serving.lease().dividedBy(2);
+        return checkpoints.loadTimeout().compareTo(half) < 0 ? checkpoints.loadTimeout() : half;
+    }
+
+    private static boolean isInterrupted(Optional<AgentCheckpoint> checkpoint) {
+        return checkpoint.isPresent() && AgentCheckpoint.INTERRUPTED.equals(checkpoint.get().state());
+    }
+
+    /** The run's newest trusted checkpoint, waiting until it is the interrupted one or the deadline passes. */
+    private static Optional<AgentCheckpoint> awaitInterrupted(Space space, SpaceCheckpointStore store, String runId,
+                                                            long deadline) {
+        Optional<AgentCheckpoint> checkpoint = store.latest(runId);
+        ai.badmonkey.agentspaces.api.space.Template<AgentCheckpoint> interrupted = ai.badmonkey.agentspaces.api.space
+                .Template.of(AgentCheckpoint.class)
+                .whereTag(SpaceCheckpointStore.RUN_TAG, ai.badmonkey.agentspaces.api.space.Matchers.eq(runId))
+                .where("state", ai.badmonkey.agentspaces.api.space.Matchers.eq(AgentCheckpoint.INTERRUPTED));
+        while (!isInterrupted(checkpoint)) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0 || space.read(interrupted, java.time.Duration.ofNanos(left)).isEmpty()) {
+                return checkpoint;
+            }
+            checkpoint = store.latest(runId);
+            if (!isInterrupted(checkpoint)) {
+                return checkpoint; // an interrupted checkpoint from an untrusted writer: no use waiting for it
+            }
+        }
+        return checkpoint;
+    }
+
+    private void complete(Serving<?, ?> parts, ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume> taken,
+                          Object result) {
+        if (result == null) {
+            parts.space().complete(taken);
+        } else if (result instanceof Tagged<?> tagged) {
+            parts.space().complete(taken, tagged.entry(), InterruptBridge.resultLease(), tagged.tags());
+        } else {
+            parts.space().complete(taken, result, InterruptBridge.resultLease());
+        }
+    }
+
+    /**
+     * Watches the serving's space for {@link AgentCancel} (SAA-A-06): a run this replica executes is interrupted and
+     * answers {@link AgentCanceled}; a run waiting for an answer is cancelled by the replica that takes the cue.
+     */
+    private void watchCancels(Serving<?, ?> parts, AgentBinder.Bound bound) {
+        ai.badmonkey.agentspaces.api.space.Subscription[] subscription = new ai.badmonkey.agentspaces.api.space
+                .Subscription[1];
+        subscription[0] = parts.space().notify(ai.badmonkey.agentspaces.api.space.Template.of(AgentCancel.class),
+                (ai.badmonkey.agentspaces.api.space.SpaceEvent<AgentCancel> event) -> {
+                    if (!bound.isRunning()) {
+                        if (subscription[0] != null) {
+                            subscription[0].close();
+                        }
+                        return;
+                    }
+                    if (event.kind() == ai.badmonkey.agentspaces.api.space.SpaceEvent.Kind.WRITTEN) {
+                        AgentCancel cue = event.entry();
+                        if (cue.agent().isEmpty() || cue.agent().equals(parts.serving().name())) {
+                            Thread.ofVirtual().start(() -> cancel(parts, cue));
+                        }
+                    }
+                }, ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofDays(365)));
+    }
+
+    private void cancel(Serving<?, ?> parts, AgentCancel cue) {
+        // A run this replica is executing: interrupt it; the run answers AgentCanceled.
+        for (Map.Entry<String, Active> run : active.entrySet()) {
+            Active a = run.getValue();
+            if (!a.serving().equals(parts.serving().name())) {
+                continue;
+            }
+            if (run.getKey().equals(cue.runId()) || (!cue.taskId().isEmpty() && cue.taskId().equals(a.taskId()))) {
+                if (takeCue(parts, cue)) {
+                    cancelledBy.put(run.getKey(), cue.by());
+                    // the take of the cue is slow: interrupt only if the same run still runs on that thread, which
+                    // the binder reuses for its next entry once this run ends
+                    synchronized (a) {
+                        if (active.get(run.getKey()) == a) {
+                            a.thread().interrupt();
+                            LOG.log(System.Logger.Level.INFO, run.getKey() + ": cancelled by " + cue.by());
+                        } else {
+                            cancelledBy.remove(run.getKey());
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        // A run waiting for an answer: whichever replica takes the cue cancels it.
+        Space interrupts;
+        try {
+            interrupts = group.space(checkpoints.space());
+        } catch (IllegalArgumentException e) {
+            return;
+        }
+        String runId = cue.runId();
+        if (runId.isEmpty() && !cue.taskId().isEmpty()) {
+            runId = parts.space().readAllEntries(ai.badmonkey.agentspaces.api.space.Template.of(AgentInterrupted.class)
+                            .whereTag(TASK_TAG, ai.badmonkey.agentspaces.api.space.Matchers.eq(cue.taskId())), 16)
+                    .stream().map(e -> e.value().runId()).findFirst().orElse("");
+        }
+        if (runId.isEmpty()) {
+            return;
+        }
+        Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentInterrupt>> waiting = interrupts.take(
+                ai.badmonkey.agentspaces.api.space.Template.of(AgentInterrupt.class)
+                        .where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(runId)),
+                ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofMinutes(1)), java.time.Duration.ZERO);
+        if (waiting.isEmpty() || !takeCue(parts, cue)) {
+            waiting.ifPresent(w -> interrupts.complete(w, w.entry(),
+                    ai.badmonkey.agentspaces.api.space.Lease.of(checkpoints.interruptedLease()),
+                    Map.of(SpaceCheckpointStore.RUN_TAG, w.entry().runId())));
+            return;
+        }
+        AgentInterrupt interrupt = waiting.get().entry();
+        interrupts.complete(waiting.get());
+        parts.bridge().cancelAsk(interrupt);
+        retireInterrupted(parts, runId);
+        Object result = canceled(parts, new RunIdentification(interrupt.sessionId().isEmpty() ? runId
+                : interrupt.sessionId(), runId), interrupt.replyTags(), cue.by());
+        Tagged<?> tagged = (Tagged<?>) result;
+        parts.space().write(tagged.entry(), InterruptBridge.resultLease(), tagged.tags());
+        LOG.log(System.Logger.Level.INFO, runId + ": cancelled while waiting for an answer, by " + cue.by());
+    }
+
+    /**
+     * Ends a run's registration under its lock, so a cancel that finds it afterwards does not interrupt the thread,
+     * which the binder reuses; a cancel that interrupted it too late is cleared here.
+     */
+    private void deactivate(String runId) {
+        Active a = active.get(runId);
+        if (a != null) {
+            synchronized (a) {
+                active.remove(runId, a);
+            }
+        }
+        if (cancelledBy.remove(runId) != null) {
+            Thread.interrupted();
+        }
+    }
+
+    /** A cancel cue written for this run before it started or while it moved between replicas: taken, its author. */
+    private Optional<String> pendingCancel(Serving<?, ?> parts, String runId, String taskId) {
+        for (AgentCancel cue : parts.space().readAll(ai.badmonkey.agentspaces.api.space.Template.of(AgentCancel.class),
+                64)) {
+            boolean ours = cue.agent().isEmpty() || cue.agent().equals(parts.serving().name());
+            boolean names = cue.runId().equals(runId) || (!taskId.isEmpty() && cue.taskId().equals(taskId));
+            if (ours && names && takeCue(parts, cue)) {
+                LOG.log(System.Logger.Level.INFO, runId + ": cancelled by " + cue.by() + " before it ran here");
+                return Optional.of(cue.by());
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Takes a cancel cue, so it acts once. */
+    private boolean takeCue(Serving<?, ?> parts, AgentCancel cue) {
+        ai.badmonkey.agentspaces.api.space.Template<AgentCancel> template = ai.badmonkey.agentspaces.api.space.Template
+                .of(AgentCancel.class).where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(cue.runId()))
+                .where("taskId", ai.badmonkey.agentspaces.api.space.Matchers.eq(cue.taskId()));
+        Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentCancel>> taken = parts.space().take(template,
+                ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofSeconds(30)), java.time.Duration.ZERO);
+        taken.ifPresent(t -> parts.space().complete(t));
+        return taken.isPresent();
+    }
+
+    private Tagged<AgentCanceled> canceled(Serving<?, ?> parts, RunIdentification id, Map<String, String> tags,
+                                           String by) {
+        if (parts.store() != null) {
+            parts.store().delete(id);
+        }
+        retireInterrupt(id.runId());
+        return Tagged.of(new AgentCanceled(id.runId(), parts.serving().name(), by), tags);
+    }
+
+    /** The {@link AgentInterrupted} results an A2A task shows while it waits, retired once the run moves on. */
+    private void retireInterrupted(Serving<?, ?> parts, String runId) {
+        for (Space.Entry<AgentInterrupted> e : parts.space().readAllEntries(
+                ai.badmonkey.agentspaces.api.space.Template.of(AgentInterrupted.class)
+                        .where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(runId)), 16)) {
+            if (e.tags() != null && e.tags().containsKey(TASK_TAG)) {
+                parts.space().take(ai.badmonkey.agentspaces.api.space.Template.of(AgentInterrupted.class)
+                                .where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(runId))
+                                .whereTag(TASK_TAG, ai.badmonkey.agentspaces.api.space.Matchers.eq(e.tags().get(TASK_TAG))),
+                        ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofSeconds(30)),
+                        java.time.Duration.ZERO).ifPresent(t -> parts.space().complete(t));
+            }
+        }
+    }
+
+    private void retireInterrupt(String runId) {
+        Space space = group.space(checkpoints.space());
+        ai.badmonkey.agentspaces.api.space.Template<AgentInterrupt> template = ai.badmonkey.agentspaces.api.space
+                .Template.of(AgentInterrupt.class).where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(runId));
+        while (true) {
+            Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentInterrupt>> t = space.take(template,
+                    ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofSeconds(30)), java.time.Duration.ZERO);
+            if (t.isEmpty()) {
+                return;
+            }
+            space.complete(t.get());
+        }
+    }
+
+    /** The space a serving takes from: its own, or the group's sole space. */
+    private Space servingSpace(AgentServing serving) {
+        if (!serving.space().isEmpty()) {
+            return group.space(serving.space());
+        }
+        if (group.spaceNames().size() == 1) {
+            return group.space(group.spaceNames().iterator().next());
+        }
+        throw new IllegalStateException("serving '" + serving.name() + "' names no space, and group '" + group.name()
+                + "' has " + group.spaceNames().size() + " spaces: set the serving's space");
+    }
+
+    /** This build cannot continue the run: say so, let the take lapse, and end the run at the limit (§3.9). */
+    private Object lapse(AgentServing serving, SpaceCheckpointStore store, AgentCheckpoint checkpoint, String reason,
+                         Map<String, String> replyTags) {
+        int earlier = store.lapses(checkpoint.runId());
+        lapses.incrementAndGet();
+        store.lapse(new AgentLapse(checkpoint.runId(), serving.name(), group.identity().peerId().value(),
+                serving.version(), serving.compatibleFrom(), checkpoint.agentVersion(), reason,
+                System.currentTimeMillis()));
+        if (earlier + 1 >= checkpoints.incompatibleAttempts()) {
+            return failed(serving, checkpoint.runId(), replyTags, "no replica could continue the run after "
+                    + (earlier + 1) + " lapse(s); the last: " + reason + " (checkpoint kept until its lease ends)");
+        }
+        LOG.log(System.Logger.Level.WARNING, checkpoint.runId() + ": this build (" + serving.version() + ", from "
+                + serving.compatibleFrom() + ") cannot continue it: " + reason + "; letting the take lapse ("
+                + (earlier + 1) + " of " + checkpoints.incompatibleAttempts() + ")");
+        throw new IncompatibleCheckpointException(checkpoint.runId() + ": " + reason);
+    }
+
+    /** A checkpoint's writer is believed when it is this peer, or a member whose card serves the same name. */
+    private Predicate<AgentId> trustedWriters(String serving) {
+        PeerId self = group.identity().peerId();
+        return writer -> {
+            if (writer == null) {
+                return false;
+            }
+            if (writer.peer().equals(self)) {
+                return true;
+            }
+            try {
+                return !group.discovery().find(AgentCard.class, card -> card.issuer().equals(writer.peer())
+                        && card.agent().localName().equals(serving)).isEmpty();
+            } catch (IllegalStateException e) {
+                return false; // a group without discovery believes only itself
+            }
+        };
+    }
+
+    private Tagged<AgentFailed> failed(AgentServing serving, String runId, Map<String, String> replyTags,
+                                       String reason) {
+        failedAnswers.incrementAndGet();
+        LOG.log(System.Logger.Level.WARNING, runId + ": answered with AgentFailed: " + reason);
+        return Tagged.of(new AgentFailed(runId, serving.name(), reason), replyTags);
+    }
+
+    private static Map<String, String> replyTags(Map<String, String> inputTags) {
+        Map<String, String> tags = new LinkedHashMap<>();
+        for (String key : REPLY_TAGS) {
+            String value = inputTags.get(key);
+            if (value != null) {
+                tags.put(key, value);
+            }
+        }
+        return tags;
+    }
+
+    private static Map<String, String> meta(AgentServing serving, CheckpointCompatibility compatibility) {
+        Map<String, String> meta = new LinkedHashMap<>();
+        meta.put(FRAMEWORK, "spring-ai-agent");
+        meta.put("saa.version", springAiAgentVersion());
+        meta.put("saa.fingerprint", compatibility.fingerprint());
+        meta.put("agent.version", serving.version());
+        meta.put("agent.compatible-from", serving.compatibleFrom());
+        return meta;
+    }
+
+    /** The Spring AI Agent version on the classpath, from its jar manifest, or the version this module was built on. */
+    static String springAiAgentVersion() {
+        String version = Agent.class.getPackage().getImplementationVersion();
+        return version == null || version.isBlank() ? "0.8.0" : version;
+    }
+
+    private static String rootMessage(Throwable e) {
+        Throwable root = e;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return root.getClass().getSimpleName() + ": " + root.getMessage();
+    }
+
+    /** Puts the attempt the server recorded into the run, where fleet calls read it. */
+    private static final class AttemptHook implements RunHook {
+        @Override
+        public void onRunStart(ExecutionContext context) {
+            Integer attempt = ATTEMPT.get();
+            if (attempt != null) {
+                context.setAttribute(FleetAgent.ATTEMPT, attempt);
+            }
+        }
+    }
+
+    /** Thrown to let a take lapse when this build cannot continue the run's checkpoint. */
+    static final class IncompatibleCheckpointException extends RuntimeException {
+        IncompatibleCheckpointException(String message) {
+            super(message);
+        }
+    }
+
+    /** Kept apart so the server loads without {@code spring-ai-agent-session}, which is optional. */
+    private static final class Sessions {
+        static void install(ExecutionPipeline.Builder pipeline, org.springframework.ai.session.SessionService service) {
+            new org.springframework.ai.agent.session.SessionFeature(service).install(pipeline);
+        }
+    }
+}

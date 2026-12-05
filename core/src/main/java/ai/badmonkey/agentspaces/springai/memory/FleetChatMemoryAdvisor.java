@@ -35,7 +35,12 @@ import java.util.Optional;
  * keeps it; otherwise the {@link ConversationIdResolver} chooses one, and a call
  * the resolver cannot place passes through without memory instead of failing.
  * Worker code therefore never threads a conversation ID through its methods.
+ *
+ * @deprecated since 0.8.0, for removal in 0.9.0: F3 chat memory is replaced by session memory
+ *             ({@link SpaceSessionRepository}, {@link FleetSessionAdvisors}; srad/agentspaces-springai-agent.md
+ *             SAA-M-03). Spring AI deprecates its chat memory for removal in 3.0.
  */
+@Deprecated(since = "0.8.0", forRemoval = true)
 public class FleetChatMemoryAdvisor implements CallAdvisor, StreamAdvisor {
 
     private final MessageChatMemoryAdvisor delegate;

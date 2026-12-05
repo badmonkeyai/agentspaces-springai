@@ -55,6 +55,13 @@ public class FleetUsageObservationHandler implements ObservationHandler<ChatMode
         return context instanceof ChatModelObservationContext;
     }
 
+    private static final String STARTED = FleetUsageObservationHandler.class.getName() + ".started";
+
+    @Override
+    public void onStart(ChatModelObservationContext context) {
+        context.put(STARTED, System.nanoTime());
+    }
+
     @Override
     public void onStop(ChatModelObservationContext context) {
         ChatResponse response = context.getResponse();
@@ -62,16 +69,30 @@ public class FleetUsageObservationHandler implements ObservationHandler<ChatMode
             return;
         }
         Usage usage = response.getMetadata().getUsage();
+        String requested = context.getRequest() != null && context.getRequest().getOptions() != null
+                ? context.getRequest().getOptions().getModel() : null;
         String model = response.getMetadata().getModel();
         if (model == null || model.isBlank()) {
-            model = context.getRequest() != null && context.getRequest().getOptions() != null
-                    && context.getRequest().getOptions().getModel() != null
-                    ? context.getRequest().getOptions().getModel() : "unknown";
+            model = requested != null ? requested : "unknown";
         }
         String provider = context.getOperationMetadata() == null ? "" : context.getOperationMetadata().provider();
-        String agent = TakeContext.current().map(take -> take.agent().encoded()).orElse("");
+        java.util.Optional<TakeContext> take = TakeContext.current();
+        String agent = take.map(t -> t.agent().encoded()).orElse("");
+        // srad/agentspaces-springai-agent.md §10.5: the model asked for (a gateway may answer with another), the
+        // prompt-cache share of the input, the requester a fleet model call was served for, the take the call ran
+        // under (<agent>:<entry id>, a served Spring AI Agent's run id), the call's duration, the provider's id.
+        String run = take.map(t -> t.agent().localName() + ":" + t.entryId()).orElse("");
+        Long started = context.get(STARTED);
+        long millis = started == null ? 0 : java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         sink.record(new ModelUsage(model, provider == null ? "" : provider, value(usage.getPromptTokens()),
-                value(usage.getCompletionTokens()), value(usage.getTotalTokens()), agent, peer));
+                value(usage.getCompletionTokens()), value(usage.getTotalTokens()), agent, peer,
+                requested == null ? "" : requested, longValue(usage.getCacheReadInputTokens()),
+                longValue(usage.getCacheWriteInputTokens()), UsageAttribution.requester().orElse(""), run, millis,
+                response.getMetadata().getId()));
+    }
+
+    private static long longValue(Long tokens) {
+        return tokens == null ? 0 : tokens;
     }
 
     private static long value(Integer tokens) {

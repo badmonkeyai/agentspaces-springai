@@ -63,14 +63,16 @@ class MessagePartsBaselineTest {
     }
 
     @Test
-    void reasoningAndPartialToolCallChunksAreEmptyDeltas() {
+    void reasoningAndPartialToolCallChunksTravelAsParts() {
+        // Before 0.8.0 these mapped to empty deltas and were dropped (SAA-M-10 carries them).
         AssistantMessage reasoning = AssistantMessage.builder().reasoning(ReasoningPart.of("thinking")).build();
         AssistantMessage partialCall = AssistantMessage.builder()
                 .part(StreamingParts.partial(ToolCallPart.of(CALL), 0)).build();
 
-        assertThat(ModelServer.empty(only(reasoning))).isTrue();
-        assertThat(ModelServer.empty(only(partialCall))).isTrue();
-        assertThat(WireMapping.toWire(partialCall).toolCalls()).isEmpty();
+        assertThat(ModelServer.empty(only(reasoning))).isFalse();
+        assertThat(ModelServer.empty(only(partialCall))).isFalse();
+        assertThat(WireMapping.toWire(partialCall).toolCalls()).as("flat view keeps complete calls only").isEmpty();
+        assertThat(WireMapping.toWire(partialCall).parts()).hasSize(1);
     }
 
     @Test

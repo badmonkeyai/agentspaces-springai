@@ -15,7 +15,10 @@
  */
 package ai.badmonkey.agentspaces.examples.springai.fleet;
 
-import ai.badmonkey.agentspaces.springai.memory.SpaceChatMemoryRepository;
+import ai.badmonkey.agentspaces.api.space.Template;
+import ai.badmonkey.agentspaces.springai.FleetContext;
+import ai.badmonkey.agentspaces.springai.memory.FleetSessionAdvisors;
+import ai.badmonkey.agentspaces.springai.model.wire.SessionRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -50,8 +53,10 @@ class SpringAiFleetTest {
             assertThat(answer).startsWith("Here is your briefing.")
                     .contains("tuple spaces coordinate agents through a shared, leased space.")
                     .contains("[fr] tuple spaces");
-            // The workers ran their model calls inside takes, so their memory is keyed by task.
-            assertThat(summarizer.getBean(SpaceChatMemoryRepository.class).findConversationIds()).isNotEmpty();
+            // The workers ran their model calls inside takes, so their sessions are keyed by task.
+            assertThat(summarizer.getBean(FleetContext.class).group().space("conversations")
+                    .readAll(Template.of(SessionRecord.class), 100)).isNotEmpty()
+                    .allSatisfy(r -> assertThat(r.metadata()).containsKey(FleetSessionAdvisors.TAKE_ATTRIBUTE));
         }
     }
 }

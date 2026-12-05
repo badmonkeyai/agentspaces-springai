@@ -44,7 +44,12 @@ import static ai.badmonkey.agentspaces.api.space.Matchers.lt;
  * <p>Spring AI does not store tool-call intermediate messages in chat memory, so
  * a resumed conversation replays the user and assistant turns, and tools run
  * again if the model asks for them.
+ *
+ * @deprecated since 0.8.0, for removal in 0.9.0: F3 chat memory is replaced by session memory
+ *             ({@link SpaceSessionRepository}, {@link FleetSessionAdvisors}; srad/agentspaces-springai-agent.md
+ *             SAA-M-03). Spring AI deprecates its chat memory for removal in 3.0.
  */
+@Deprecated(since = "0.8.0", forRemoval = true)
 public class SpaceChatMemoryRepository implements ChatMemoryRepository {
 
     private static final int READ_LIMIT = 10_000;

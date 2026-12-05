@@ -19,10 +19,10 @@ and is the first that uses Spring AI and `agentspaces-springai`.
   take. `TakeLeaseAdvisor`, added to every auto-configured `ChatClient` by the
   library, renews the take lease on every model round-trip, so a two-minute lease
   covers any length of work while the worker makes progress.
-- **Chat memory in the space (F3).** With `agentspaces.springai.memory.enabled`,
-  each worker's conversation is stored in the replicated `conversations` space,
-  keyed by the task's entry ID, so a task that reappears after a crash resumes
-  with its conversation.
+- **Session memory in the space (F3).** With `agentspaces.springai.memory.enabled`,
+  each worker's conversation is a Spring AI session log in the replicated
+  `conversations` space, keyed by the task's entry ID, so a task that reappears
+  after a crash resumes with its conversation, tool rounds included.
 
 ## The API in this example
 
@@ -76,7 +76,7 @@ agentspaces:
 | `@SpaceAgent`, `@SpaceTake` | `agentspaces-spring-boot-starter`, `agentspaces-agent` | A Spring bean that works tasks from the space |
 | `ChatClient.Builder` | Spring AI | Injected into each agent; the library's customizers add the lease and memory advisors |
 | `FleetTools` | `agentspaces-springai` | The fleet's AgentCards as Spring AI tools |
-| `SpaceChatMemoryRepository` | `agentspaces-springai` | The workers' chat memory, in the space |
+| `SpaceSessionRepository`, `FleetSessionAdvisors` | `agentspaces-springai` | The workers' session memory, in the space |
 
 Source: [SpringAiFleet.java](src/main/java/ai/badmonkey/agentspaces/examples/springai/fleet/SpringAiFleet.java).
 

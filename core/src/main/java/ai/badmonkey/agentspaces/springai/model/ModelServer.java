@@ -30,10 +30,12 @@ import ai.badmonkey.agentspaces.springai.model.wire.ModelRequest;
 import ai.badmonkey.agentspaces.springai.model.wire.ModelResponse;
 import ai.badmonkey.agentspaces.springai.model.wire.WireGeneration;
 import ai.badmonkey.agentspaces.springai.model.wire.WireMessage;
+import ai.badmonkey.agentspaces.springai.model.wire.WirePart;
 import ai.badmonkey.agentspaces.springai.model.wire.WireToolCall;
 import ai.badmonkey.agentspaces.springai.model.wire.WireUsage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.scheduling.TaskScheduler;
@@ -77,7 +79,8 @@ public class ModelServer implements SmartLifecycle {
     private static final System.Logger LOG = System.getLogger(ModelServer.class.getName());
 
     /** The durations and limits a server works with. */
-    public record Settings(Duration lease, Duration chunkLease, Duration responseLease, int concurrency) {
+    public record Settings(Duration lease, Duration chunkLease, Duration responseLease, int concurrency,
+                           ProviderExtras.Policy extras) {
         /** Validates the values. */
         public Settings {
             Objects.requireNonNull(lease, "lease");
@@ -86,6 +89,12 @@ public class ModelServer implements SmartLifecycle {
             if (concurrency < 1) {
                 throw new IllegalArgumentException("concurrency must be positive");
             }
+            extras = extras == null ? ProviderExtras.Policy.NONE : extras;
+        }
+
+        /** Settings that accept no provider extras. */
+        public Settings(Duration lease, Duration chunkLease, Duration responseLease, int concurrency) {
+            this(lease, chunkLease, responseLease, concurrency, ProviderExtras.Policy.NONE);
         }
     }
 
@@ -199,12 +208,19 @@ public class ModelServer implements SmartLifecycle {
                 answer(taken, failure(request, model, attempt, "model '" + model + "' is not served by " + servedBy));
                 return;
             }
+            // Provider extras the policy accepts for this model, over its defaults (srad/agentspaces-springai-agent.md
+            // SAA-P-03); a key it does not accept fails the request naming the key.
+            Map<String, Object> extras = settings.extras().resolve(model,
+                    request.options() == null ? Map.of() : request.options().extra());
             Prompt prompt = new Prompt(WireMapping.fromWire(request.messages()), WireMapping.forProvider(
-                    chat.get().getOptions(), WireMapping.fromWire(request.options(), model, request.tools())));
+                    chat.get().getOptions(), WireMapping.fromWire(request.options(), model, request.tools()),
+                    extras));
             if (request.stream()) {
                 stream(taken, request, model, attempt, chat.get(), prompt);
             } else {
-                ChatResponse response = chat.get().call(prompt);
+                // Fleet usage records the requester this call is made for (srad/agentspaces-springai-agent.md §10.5).
+                ChatResponse response = ai.badmonkey.agentspaces.springai.usage.UsageAttribution
+                        .forRequester(request.requester(), () -> chat.get().call(prompt));
                 answer(taken, new ModelResponse(request.requestId(), model, WireMapping.generations(response),
                         WireMapping.usage(response), null, servedBy, attempt));
             }
@@ -231,7 +247,9 @@ public class ModelServer implements SmartLifecycle {
         ScheduledFuture<?> flusher = scheduler.scheduleWithFixedDelay(writer::flushIfDue,
                 Instant.now().plus(chunking.interval()), chunking.interval());
         try {
-            writer.disposable = chat.stream(prompt).subscribe(writer::add, writer::fail, writer::finish);
+            // The aggregator rebuilds the whole message, reasoning and part order included, for the final response.
+            writer.disposable = new MessageAggregator().aggregate(chat.stream(prompt), writer::aggregated)
+                    .subscribe(writer::add, writer::fail, writer::finish);
             if (writer.cancelled.get()) {
                 writer.disposable.dispose();
             }
@@ -258,15 +276,14 @@ public class ModelServer implements SmartLifecycle {
         return new ModelResponse(request.requestId(), model, List.of(), null, error, servedBy, attempt);
     }
 
-    /** A delta with no text, tool call, media, or finish reason: nothing a caller can use. */
+    /** A delta with no text, tool call, media, part, or finish reason: nothing a caller can use. */
     static boolean empty(WireGeneration generation) {
         if (generation.finishReason() != null) {
             return false;
         }
         WireMessage output = generation.output();
         return output == null || ((output.text() == null || output.text().isEmpty())
-                && (output.toolCalls() == null || output.toolCalls().isEmpty())
-                && (output.media() == null || output.media().isEmpty()));
+                && output.toolCalls().isEmpty() && output.media().isEmpty() && output.parts().isEmpty());
     }
 
     private int nextAttempt(String requestId) {
@@ -291,6 +308,7 @@ public class ModelServer implements SmartLifecycle {
         private WireUsage usage;
         private String finishReason;
         private String error;
+        private ChatResponse aggregated;
 
         StreamWriter(String requestId, String model, int attempt) {
             this.requestId = requestId;
@@ -301,8 +319,6 @@ public class ModelServer implements SmartLifecycle {
         synchronized void add(ChatResponse response) {
             for (WireGeneration generation : WireMapping.generations(response)) {
                 if (empty(generation)) {
-                    // Spring AI 2.1 streams reasoning-only chunks and partial tool-call parts;
-                    // neither maps to the wire yet, so they would arrive as empty deltas.
                     continue;
                 }
                 buffer.add(generation);
@@ -363,9 +379,22 @@ public class ModelServer implements SmartLifecycle {
             lastFlush = Instant.now();
         }
 
+        synchronized void aggregated(ChatResponse response) {
+            aggregated = response;
+        }
+
         synchronized ModelResponse response() {
             WireMessage message = new WireMessage("assistant", text.toString(),
                     new ArrayList<>(toolCalls.values()), List.of(), List.of(), Map.of());
+            if (error == null && !cancelled.get() && aggregated != null && aggregated.getResult() != null) {
+                // A stream whose whole message needs parts (reasoning, payloads) answers with it; a plain one
+                // keeps the flat message it always had.
+                List<WirePart> parts = WireMapping.parts(aggregated.getResult().getOutput());
+                if (!parts.isEmpty()) {
+                    message = new WireMessage("assistant", text.toString(), new ArrayList<>(toolCalls.values()),
+                            List.of(), List.of(), Map.of(), parts);
+                }
+            }
             return new ModelResponse(requestId, model, List.of(new WireGeneration(message, finishReason)),
                     usage, error, servedBy, attempt);
         }

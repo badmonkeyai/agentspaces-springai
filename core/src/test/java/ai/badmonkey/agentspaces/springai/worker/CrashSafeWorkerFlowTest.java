@@ -55,7 +55,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * on every round-trip, so W2, running beside it, never gets the task. Then W1 is
  * killed mid-loop: its lease lapses, the task reappears at W2, and W2's first
  * prompt already holds W1's conversation, read from the space by the task's
- * entry ID.
+ * entry ID. Since 0.8.0 the conversation is a session log that keeps the tool
+ * rounds (srad/agentspaces-springai-agent.md SAA-M-08), so W2 resumes inside
+ * W1's tool loop with W1's results, and the tool does not run again.
  */
 class CrashSafeWorkerFlowTest {
 
@@ -142,6 +144,16 @@ class CrashSafeWorkerFlowTest {
     @SpringBootConfiguration
     @EnableAutoConfiguration
     static class SecondWorker {
+        final AtomicInteger steps = new AtomicInteger();
+
+        @Bean
+        ToolCallback slowStep() {
+            return FunctionToolCallback.builder("slow_step", (Step step) -> {
+                steps.incrementAndGet();
+                return "step " + step.n() + " done again";
+            }).description("one slow step").inputType(Step.class).build();
+        }
+
         @Bean
         ScriptedChatModel chatModel() {
             return new ScriptedChatModel(prompt -> {
@@ -152,8 +164,8 @@ class CrashSafeWorkerFlowTest {
         }
 
         @Bean
-        Planner planner(ChatClient.Builder builder) {
-            return new Planner(builder, List.of(), "w2");
+        Planner planner(ChatClient.Builder builder, List<ToolCallback> tools) {
+            return new Planner(builder, tools, "w2");
         }
     }
 
@@ -203,8 +215,12 @@ class CrashSafeWorkerFlowTest {
                         .map(Message::getText).toList();
                 assertThat(firstPrompt).contains("outline the offsite", "outline: gather, compare, decide",
                         "detail the outline");
-                assertThat(w2.prompts.get(0).getInstructions())
-                        .noneMatch(ToolResponseMessage.class::isInstance);
+                // ...including W1's tool rounds: W2 resumes inside the loop, and runs no step again.
+                List<String> results = w2.prompts.get(0).getInstructions().stream()
+                        .filter(ToolResponseMessage.class::isInstance).map(ToolResponseMessage.class::cast)
+                        .flatMap(t -> t.getResponses().stream()).map(r -> r.responseData()).toList();
+                assertThat(results).contains("\"step 0 done\"", "\"step 1 done\"");
+                assertThat(second.getBean(SecondWorker.class).steps).hasValue(0);
             } finally {
                 if (second != null) {
                     second.close();

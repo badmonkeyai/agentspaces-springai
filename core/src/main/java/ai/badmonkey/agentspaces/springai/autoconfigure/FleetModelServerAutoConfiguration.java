@@ -22,6 +22,7 @@ import ai.badmonkey.agentspaces.springai.model.FleetChatModel;
 import ai.badmonkey.agentspaces.springai.model.ModelCatalog;
 import ai.badmonkey.agentspaces.springai.model.ModelRequestRouter;
 import ai.badmonkey.agentspaces.springai.model.ModelServer;
+import ai.badmonkey.agentspaces.springai.model.ProviderExtras;
 import ai.badmonkey.agentspaces.springai.model.StreamChunkingPolicy;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -121,6 +122,7 @@ public class FleetModelServerAutoConfiguration {
         return new ModelServer(fleet.requiredSpace(server.space(), "agentspaces.springai.model-server.space"),
                 catalog, router, chunking, scheduler.scheduler(), fleet.peerId().value(),
                 new ModelServer.Settings(server.lease(), server.chunkLease(), server.responseLease(),
-                        server.concurrency()));
+                        server.concurrency(), new ProviderExtras.Policy(server.extras().allowed(),
+                        server.extras().defaults())));
     }
 }

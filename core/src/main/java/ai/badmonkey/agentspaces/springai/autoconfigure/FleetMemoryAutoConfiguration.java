@@ -17,64 +17,83 @@ package ai.badmonkey.agentspaces.springai.autoconfigure;
 
 import ai.badmonkey.agentspaces.springai.FleetContext;
 import ai.badmonkey.agentspaces.springai.memory.ConversationIdResolver;
-import ai.badmonkey.agentspaces.springai.memory.FleetChatMemoryAdvisor;
-import ai.badmonkey.agentspaces.springai.memory.SpaceChatMemoryRepository;
+import ai.badmonkey.agentspaces.springai.memory.FleetSessionAdvisors;
+import ai.badmonkey.agentspaces.springai.memory.SpaceSessionRepository;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.ChatClientBuilderCustomizer;
-import org.springframework.ai.chat.memory.ChatMemory;
-import org.springframework.ai.chat.memory.ChatMemoryRepository;
-import org.springframework.ai.chat.memory.MessageWindowChatMemory;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.session.DefaultSessionService;
+import org.springframework.ai.session.EventFilter;
+import org.springframework.ai.session.SessionRepository;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.compaction.ChatModelSummarizer;
+import org.springframework.ai.session.compaction.TurnCountTrigger;
+import org.springframework.ai.session.compaction.WindowCompactionStrategy;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
+
+import java.time.Duration;
 
 /**
- * F3, chat memory in a replicated space: a {@link SpaceChatMemoryRepository}
- * over the configured space, the {@code ChatMemory} window over it, the
- * {@link ConversationIdResolver}, and a {@link FleetChatMemoryAdvisor} added to
- * every auto-configured {@code ChatClient.Builder}. An application's own
- * {@code ChatMemoryRepository} or {@code ChatMemory} bean replaces the one here.
- * Ordered before Spring AI's chat-memory auto-configuration, so its in-memory
- * default backs off.
+ * F3 after 0.8.0: session memory in a replicated space (srad/agentspaces-springai-agent.md SAA-M-03, after
+ * spring-ai-2.md §11.3), on with {@code agentspaces.springai.memory.enabled=true}. A {@link SpaceSessionRepository}
+ * unless the application has its own {@link SessionRepository}; a {@link SessionService} over it unless the
+ * application has one; and {@link FleetSessionAdvisors} on every auto-configured {@code ChatClient}. This
+ * configuration runs before Spring AI's {@code SessionServiceAutoConfiguration}, so the session service follows
+ * {@code agentspaces.springai.memory.ttl} and Spring's own service backs off.
  */
 @AutoConfiguration(after = AgentSpacesSpringAiAutoConfiguration.class,
-        beforeName = "org.springframework.ai.model.chat.memory.autoconfigure.ChatMemoryAutoConfiguration")
-@ConditionalOnClass(ChatClient.class)
+        beforeName = {"org.springframework.ai.model.session.autoconfigure.SessionServiceAutoConfiguration",
+                "org.springframework.ai.model.chat.memory.autoconfigure.ChatMemoryAutoConfiguration"})
+@ConditionalOnClass({ChatClient.class, SessionService.class})
 @ConditionalOnBean(FleetContext.class)
 @ConditionalOnProperty(prefix = "agentspaces.springai.memory", name = "enabled", havingValue = "true")
 public class FleetMemoryAutoConfiguration {
 
+    /** F3's snapshot lease, kept as the default time to live. */
+    static final Duration DEFAULT_TTL = Duration.ofHours(24);
+
     /**
-     * Chat memory in the configured space.
+     * Sessions in the configured space.
      *
-     * @param fleet      the fleet context
-     * @param properties the properties
+     * @param fleet       the fleet context
+     * @param properties  the properties
+     * @param environment the environment, for {@code spring.ai.session.time-to-live}
      * @return the repository
      */
     @Bean
-    @ConditionalOnMissingBean(ChatMemoryRepository.class)
-    public SpaceChatMemoryRepository spaceChatMemoryRepository(FleetContext fleet,
-                                                               AgentSpacesSpringAiProperties properties) {
+    @ConditionalOnMissingBean(SessionRepository.class)
+    public SpaceSessionRepository spaceSessionRepository(FleetContext fleet, AgentSpacesSpringAiProperties properties,
+                                                         Environment environment) {
         AgentSpacesSpringAiProperties.Memory memory = properties.memory();
-        return new SpaceChatMemoryRepository(
-                fleet.requiredSpace(memory.space(), "agentspaces.springai.memory.space"), memory.ttl());
+        return new SpaceSessionRepository(fleet.requiredSpace(memory.space(), "agentspaces.springai.memory.space"),
+                ttl(memory, environment)).snapshotFallback(memory.snapshotFallback());
     }
 
     /**
-     * The message window over the repository.
+     * The session service.
      *
-     * @param repository the repository
-     * @param properties the properties
-     * @return the chat memory
+     * @param repository  the repository
+     * @param properties  the properties
+     * @param environment the environment, for {@code spring.ai.session.*}
+     * @return the service
      */
     @Bean
     @ConditionalOnMissingBean
-    public ChatMemory chatMemory(ChatMemoryRepository repository, AgentSpacesSpringAiProperties properties) {
-        return MessageWindowChatMemory.builder().chatMemoryRepository(repository)
-                .maxMessages(properties.memory().maxMessages()).build();
+    public SessionService sessionService(SessionRepository repository, AgentSpacesSpringAiProperties properties,
+                                         Environment environment) {
+        return DefaultSessionService.builder().sessionRepository(repository)
+                .defaultTimeToLive(ttl(properties.memory(), environment))
+                .allowSystemMessages(Binder.get(environment).bind("spring.ai.session.allow-system-messages",
+                        Boolean.class).orElse(false))
+                .build();
     }
 
     /**
@@ -90,26 +109,53 @@ public class FleetMemoryAutoConfiguration {
     }
 
     /**
-     * The memory advisor.
+     * Spring's session advisors, placed the fleet's way: the window and compaction from the properties.
      *
-     * @param memory   the chat memory
-     * @param resolver the conversation resolver
-     * @return the advisor
+     * @param service    the session service
+     * @param resolver   the conversation resolver
+     * @param properties the properties
+     * @param chatModel  the application's chat model, for {@code compaction.summarize}
+     * @return the advisors
      */
     @Bean
     @ConditionalOnMissingBean
-    public FleetChatMemoryAdvisor fleetChatMemoryAdvisor(ChatMemory memory, ConversationIdResolver resolver) {
-        return new FleetChatMemoryAdvisor(memory, resolver);
+    public FleetSessionAdvisors fleetSessionAdvisors(SessionService service, ConversationIdResolver resolver,
+                                                     AgentSpacesSpringAiProperties properties,
+                                                     ObjectProvider<ChatModel> chatModel) {
+        AgentSpacesSpringAiProperties.Memory memory = properties.memory();
+        AgentSpacesSpringAiProperties.Compaction compaction = memory.compaction();
+        return new FleetSessionAdvisors(service, resolver, builder -> {
+            if (memory.window() > 0) {
+                builder.memory(m -> m.eventFilter(EventFilter.lastN(memory.window())));
+            }
+            if (compaction.turns() != null) {
+                WindowCompactionStrategy.Builder strategy = WindowCompactionStrategy.builder()
+                        .lastTurns(compaction.keepTurns() != null ? compaction.keepTurns()
+                                : Math.max(1, compaction.turns() / 2));
+                if (compaction.summarize()) {
+                    strategy.summarizer(ChatModelSummarizer.builder(chatModel.getObject()).build());
+                }
+                builder.compaction(new TurnCountTrigger(compaction.turns()), strategy.build())
+                        .asyncCompaction(compaction.async());
+            }
+        });
     }
 
     /**
-     * Adds the memory advisor to every auto-configured ChatClient.
+     * Adds the session advisors to every auto-configured ChatClient.
      *
-     * @param advisor the advisor
+     * @param advisors the advisors
      * @return the customizer
      */
     @Bean
-    public ChatClientBuilderCustomizer fleetChatMemoryChatClientCustomizer(FleetChatMemoryAdvisor advisor) {
-        return builder -> builder.defaultAdvisors(advisor);
+    public ChatClientBuilderCustomizer fleetSessionChatClientCustomizer(FleetSessionAdvisors advisors) {
+        return builder -> builder.defaultAdvisors(advisors.advisors());
+    }
+
+    static Duration ttl(AgentSpacesSpringAiProperties.Memory memory, Environment environment) {
+        if (memory.ttl() != null) {
+            return memory.ttl();
+        }
+        return Binder.get(environment).bind("spring.ai.session.time-to-live", Duration.class).orElse(DEFAULT_TTL);
     }
 }

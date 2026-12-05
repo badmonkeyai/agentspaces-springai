@@ -39,6 +39,8 @@ public class ObservedChatModel implements ChatModel {
     private final String model;
     private final int promptTokens;
     private final int completionTokens;
+    private long cacheRead;
+    private long cacheWrite;
 
     public ObservedChatModel(ObservationRegistry registry, String model, int promptTokens, int completionTokens) {
         this.registry = registry;
@@ -47,15 +49,22 @@ public class ObservedChatModel implements ChatModel {
         this.completionTokens = completionTokens;
     }
 
+    /** Reports prompt-cache reads and writes in its usage. */
+    public ObservedChatModel cached(long read, long write) {
+        this.cacheRead = read;
+        this.cacheWrite = write;
+        return this;
+    }
+
     @Override
     public ChatResponse call(Prompt prompt) {
         ChatModelObservationContext context = ChatModelObservationContext.builder()
                 .prompt(prompt).provider("scripted").build();
         return Observation.createNotStarted("gen_ai.client.operation", () -> context, registry).observe(() -> {
             ChatResponse response = new ChatResponse(List.of(new Generation(new AssistantMessage("ok"))),
-                    ChatResponseMetadata.builder().model(model)
+                    ChatResponseMetadata.builder().model(model).id("resp-test")
                             .usage(new DefaultUsage(promptTokens, completionTokens,
-                                    promptTokens + completionTokens)).build());
+                                    promptTokens + completionTokens, null, cacheRead, cacheWrite)).build());
             context.setResponse(response);
             return response;
         });

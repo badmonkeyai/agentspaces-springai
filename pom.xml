@@ -22,7 +22,7 @@
 
   <groupId>ai.badmonkey.agentspaces</groupId>
   <artifactId>agentspaces-springai-parent</artifactId>
-  <version>0.7.0</version>
+  <version>0.8.0-SNAPSHOT</version>
   <packaging>pom</packaging>
   <name>AgentSpaces Spring AI :: Parent</name>
   <description>
@@ -85,12 +85,15 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
-    <agentspaces.version>0.7.0</agentspaces.version>
-    <spring-boot.version>4.1.1</spring-boot.version>
-    <spring-ai.version>2.1.0-RC2</spring-ai.version>
+    <agentspaces.version>0.8.0-SNAPSHOT</agentspaces.version>
+    <spring-boot.version>4.2.0</spring-boot.version>
+    <spring-ai.version>2.1.0</spring-ai.version>
     <!-- Jackson above the Boot/Spring AI managed versions; drop once they catch up. -->
-    <jackson.version>2.21.7</jackson.version>
-    <jackson3.version>3.1.7</jackson3.version>
+    <jackson.version>2.21.8</jackson.version>
+    <jackson3.version>3.1.8</jackson3.version>
+    <!-- Spring AI Agent: incubating, merges into Spring AI 3.0 (May 2027). Only agentspaces-springai-agent uses it
+         (srad/agentspaces-springai-agent.md SAA-B-02, SAA-Q-MNT-01). -->
+    <spring-ai-agent.version>0.8.0</spring-ai-agent.version>
 
     <maven-compiler-plugin.version>3.14.0</maven-compiler-plugin.version>
     <maven-surefire-plugin.version>3.5.4</maven-surefire-plugin.version>
@@ -110,6 +113,7 @@
        -Pexamples (CI and the workspace gate turn it on, so they stay green). -->
   <modules>
     <module>core</module>
+    <module>agent</module>
   </modules>
 
   <dependencyManagement>
@@ -165,8 +169,44 @@
         <artifactId>agentspaces-springai</artifactId>
         <version>${project.version}</version>
       </dependency>
+      <dependency>
+        <groupId>ai.badmonkey.agentspaces</groupId>
+        <artifactId>agentspaces-springai-agent</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.experimental.ai</groupId>
+        <artifactId>spring-ai-agent</artifactId>
+        <version>${spring-ai-agent.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.experimental.ai</groupId>
+        <artifactId>spring-ai-agent-checkpoint</artifactId>
+        <version>${spring-ai-agent.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.experimental.ai</groupId>
+        <artifactId>spring-ai-agent-session</artifactId>
+        <version>${spring-ai-agent.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.experimental.ai</groupId>
+        <artifactId>spring-ai-agent-a2a-client</artifactId>
+        <version>${spring-ai-agent.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.experimental.ai</groupId>
+        <artifactId>spring-ai-agent-a2a-server</artifactId>
+        <version>${spring-ai-agent.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.experimental.ai</groupId>
+        <artifactId>spring-ai-agent-test</artifactId>
+        <version>${spring-ai-agent.version}</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
+
 
   <build>
     <pluginManagement>
@@ -221,6 +261,46 @@
   </build>
 
   <profiles>
+    <!-- Measured tests (srad/feature-measurements.md): the helper joins the test classpath only where the
+         workspace's measurements store sits above this repository; a clone elsewhere builds as before,
+         without agentspaces-test-measure. -Pmeasure turns it on anywhere. Each module checks from its own folder,
+         so there is one profile per module depth. -->
+    <profile>
+      <id>measure</id>
+      <activation><file><exists>${project.basedir}/../measurements/fm.json</exists></file></activation>
+      <dependencies>
+        <dependency>
+          <groupId>ai.badmonkey.agentspaces</groupId>
+          <artifactId>agentspaces-test-measure</artifactId>
+          <version>${agentspaces.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+    <profile>
+      <id>measure-depth2</id>
+      <activation><file><exists>${project.basedir}/../../measurements/fm.json</exists></file></activation>
+      <dependencies>
+        <dependency>
+          <groupId>ai.badmonkey.agentspaces</groupId>
+          <artifactId>agentspaces-test-measure</artifactId>
+          <version>${agentspaces.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+    <profile>
+      <id>measure-depth3</id>
+      <activation><file><exists>${project.basedir}/../../../measurements/fm.json</exists></file></activation>
+      <dependencies>
+        <dependency>
+          <groupId>ai.badmonkey.agentspaces</groupId>
+          <artifactId>agentspaces-test-measure</artifactId>
+          <version>${agentspaces.version}</version>
+          <scope>test</scope>
+        </dependency>
+      </dependencies>
+    </profile>
     <!-- The example applications: example 15 (springai-fleet) and the
          patterns. Development and documentation, not a deliverable: off by
          default, on in CI and verify-all.sh, so they stay green with the
@@ -230,6 +310,7 @@
       <modules>
         <module>examples/springai-fleet</module>
         <module>examples/springai-patterns</module>
+        <module>examples/springai-agent-desk</module>
       </modules>
     </profile>
     <!-- Maven Central publication: source and javadoc jars for every

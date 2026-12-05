@@ -28,11 +28,16 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.messages.part.OpaquePayload;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
+import org.springframework.ai.chat.messages.part.StreamingParts;
+import org.springframework.ai.chat.messages.part.TextPart;
 import org.springframework.ai.chat.metadata.ChatResponseMetadata;
 import org.springframework.ai.chat.metadata.DefaultUsage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
+import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.tool.function.FunctionToolCallback;
 import org.springframework.boot.SpringBootConfiguration;
@@ -63,6 +68,8 @@ class ModelServiceFlowTest {
     private static final String FOUNDING = "springai-model-service-v1";
     private static final ChatResponseMetadata USAGE = ChatResponseMetadata.builder()
             .usage(new DefaultUsage(5, 7, 12)).build();
+    private static final OpaquePayload SIGNATURE = new OpaquePayload("anthropic", "signature", "sig-7");
+    private static final Map<String, Object> NO_THINKING = Map.of("enable_thinking", false);
 
     static TestPeer seed;
     static ConfigurableApplicationContext server;
@@ -81,6 +88,23 @@ class ModelServiceFlowTest {
             if (last.getText().equals("tool please")) {
                 return AssistantMessage.builder().content("").toolCalls(List.of(new AssistantMessage.ToolCall(
                         "c1", "function", "local_lookup", "{\"q\":\"fleet\"}"))).build();
+            }
+            if (last.getText().equals("reason please")) {
+                return AssistantMessage.builder().reasoning(new ReasoningPart("weighing it", null, SIGNATURE,
+                        Map.of("provider", "anthropic"))).content("reasoned").build();
+            }
+            if (last.getText().equals("again")) {
+                // a reasoning provider needs its signed reasoning replayed in the history
+                return new AssistantMessage(prompt.getInstructions().stream()
+                        .filter(AssistantMessage.class::isInstance).map(AssistantMessage.class::cast)
+                        .flatMap(a -> a.getReasoning().stream()).filter(r -> r.payload() != null)
+                        .map(r -> "replayed " + r.payload().data()).findFirst().orElse("reasoning lost"));
+            }
+            if (last.getText().equals("qwen3 please")) {
+                // Qwen3 thinks by default, spends its budget, and answers empty (srad §3.11)
+                boolean off = prompt.getOptions() instanceof FleetChatOptions fleet
+                        && NO_THINKING.equals(fleet.getExtra().get("chat_template_kwargs"));
+                return new AssistantMessage(off ? "answer without thinking" : "");
             }
             if (last instanceof UserMessage user && !user.getMedia().isEmpty()) {
                 byte[] bytes = user.getMedia().get(0).getDataAsByteArray();
@@ -103,6 +127,13 @@ class ModelServiceFlowTest {
                         .map(i -> response("x", false))
                         .doOnCancel(() -> SERVER_CANCELLED.set(true));
             }
+            if (last.getText().equals("stream reasoning")) {
+                return Flux.just(
+                        delta(StreamingParts.partial(ReasoningPart.of("weigh"), 0)),
+                        delta(StreamingParts.partial(ReasoningPart.of("ing"), 0)),
+                        new ChatResponse(List.of(new Generation(AssistantMessage.builder()
+                                .part(TextPart.of("done")).build())), USAGE));
+            }
             if (last.getText().equals("stream a tool")) {
                 return Flux.just(response("thinking ", false),
                         new ChatResponse(List.of(new Generation(AssistantMessage.builder().content("")
@@ -120,6 +151,10 @@ class ModelServiceFlowTest {
     private static ChatResponse response(String text, boolean withUsage) {
         List<Generation> generation = List.of(new Generation(new AssistantMessage(text)));
         return withUsage ? new ChatResponse(generation, USAGE) : new ChatResponse(generation);
+    }
+
+    private static ChatResponse delta(org.springframework.ai.chat.messages.part.MessagePart part) {
+        return new ChatResponse(List.of(new Generation(AssistantMessage.builder().part(part).build())));
     }
 
     private static Message last(Prompt prompt) {
@@ -148,7 +183,8 @@ class ModelServiceFlowTest {
                 .properties(FleetApps.nodeProperties(FOUNDING, port, "model-requests"))
                 .properties(Map.of("agentspaces.springai.model-server.enabled", "true",
                         "agentspaces.springai.model-server.models", "test-model",
-                        "agentspaces.springai.model-server.chunk-interval", "20ms"))
+                        "agentspaces.springai.model-server.chunk-interval", "20ms",
+                        "agentspaces.springai.model-server.extras.allowed.test-model", "chat_template_kwargs"))
                 .run();
         caller = new SpringApplicationBuilder(CallerApp.class)
                 .properties(FleetApps.nodeProperties(FOUNDING, port, "model-requests"))
@@ -252,6 +288,63 @@ class ModelServiceFlowTest {
                 .stream().content().collectList().block(Duration.ofSeconds(30)));
         assertThat(text).contains("thinking ").contains("done: \"found streamed\"");
         assertThat(LOCAL_TOOL_CALLS.get() - before).isEqualTo(1);
+    }
+
+    @Test
+    @Timeout(60)
+    void reasoningComesBackWithItsSignatureAndIsReplayedToTheServer() {
+        ChatResponse first = chat().prompt().user("reason please").call().chatResponse();
+        AssistantMessage answer = first.getResult().getOutput();
+        assertThat(answer.getText()).isEqualTo("reasoned");
+        assertThat(answer.getReasoning()).singleElement().satisfies(r -> {
+            assertThat(r.text()).isEqualTo("weighing it");
+            assertThat(r.payload()).isEqualTo(SIGNATURE);
+            assertThat(r.replayableTo("anthropic")).isTrue();
+        });
+
+        String second = chat().prompt().messages(new UserMessage("reason please"), answer)
+                .user("again").call().content();
+        assertThat(second).isEqualTo("replayed sig-7");
+    }
+
+    @Test
+    @Timeout(60)
+    void streamedReasoningDeltasReachTheCallerAndAggregate() {
+        ChatModel fleet = caller.getBean(ChatModel.class);
+        java.util.concurrent.atomic.AtomicReference<ChatResponse> whole = new java.util.concurrent.atomic.AtomicReference<>();
+        List<ChatResponse> deltas = new MessageAggregator().aggregate(
+                fleet.stream(new Prompt(new UserMessage("stream reasoning"))), whole::set)
+                .collectList().block(Duration.ofSeconds(30));
+
+        assertThat(deltas).anySatisfy(d -> assertThat(d.getResult().getOutput().getReasoning()).isNotEmpty());
+        AssistantMessage message = whole.get().getResult().getOutput();
+        assertThat(message.getReasoning()).singleElement()
+                .satisfies(r -> assertThat(r.text()).isEqualTo("weighing"));
+        assertThat(message.getText()).isEqualTo("done");
+    }
+
+    @Test
+    @Timeout(60)
+    void aProviderExtraTurnsQwen3ThinkingOffThroughTheFleet() {
+        assertThat(chat().prompt().user("qwen3 please").call().content()).as("thinking on: empty").isEmpty();
+
+        String answer = chat().prompt()
+                .options(FleetChatOptions.builder().extra("chat_template_kwargs", NO_THINKING))
+                .user("qwen3 please").call().content();
+        assertThat(answer).isEqualTo("answer without thinking");
+    }
+
+    @Test
+    @Timeout(60)
+    void anExtraTheServerDoesNotAcceptFailsTheCallNamingIt() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> chat().prompt()
+                        .options(FleetChatOptions.builder().extra("api_key", "stolen"))
+                        .user("hello").call().content())
+                .hasStackTraceContaining("'api_key'").hasStackTraceContaining("refused");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> chat().prompt()
+                        .options(FleetChatOptions.builder().extra("logit_bias", Map.of("50256", -100)))
+                        .user("hello").call().content())
+                .hasStackTraceContaining("'logit_bias' is not accepted for model 'test-model'");
     }
 
     private static void await(BooleanSupplier condition, Duration timeout) throws InterruptedException {

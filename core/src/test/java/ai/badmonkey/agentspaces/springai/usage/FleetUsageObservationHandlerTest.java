@@ -53,8 +53,42 @@ class FleetUsageObservationHandlerTest {
         }
 
         assertThat(recorded).hasSize(2);
-        assertThat(recorded.get(0)).isEqualTo(new ModelUsage("gpt-test", "scripted", 10, 5, 15, "", "peer:z1"));
+        ModelUsage first = recorded.get(0);
+        assertThat(first.model()).isEqualTo("gpt-test");
+        assertThat(first.provider()).isEqualTo("scripted");
+        assertThat(first.promptTokens()).isEqualTo(10);
+        assertThat(first.completionTokens()).isEqualTo(5);
+        assertThat(first.totalTokens()).isEqualTo(15);
+        assertThat(first.agent()).isEmpty();
+        assertThat(first.peer()).isEqualTo("peer:z1");
+        assertThat(first.run()).isEmpty();
+        assertThat(first.responseId()).isEqualTo("resp-test");
+        assertThat(first.durationMillis()).isNotNegative();
         assertThat(recorded.get(1).agent()).isEqualTo(worker.agent().encoded());
+        assertThat(recorded.get(1).run()).isEqualTo("researcher:" + worker.entryId());
+    }
+
+    @Test
+    void theRequestedModelThePromptCacheAndTheRequesterAreRecorded() {
+        // srad/agentspaces-springai-agent.md §10.5: what a gateway was asked for against what answered, the cached
+        // share of the input, and the requester a fleet model call is served for.
+        List<ModelUsage> recorded = new CopyOnWriteArrayList<>();
+        ObservationRegistry registry = ObservationRegistry.create();
+        registry.observationConfig().observationHandler(new FleetUsageObservationHandler(recorded::add, "peer:z1"));
+        ObservedChatModel model = new ObservedChatModel(registry, "gemma4-26b", 100, 20).cached(64, 16);
+        Prompt prompt = new Prompt("route me", org.springframework.ai.chat.prompt.ChatOptions.builder()
+                .model("qwen3.8-27b").build());
+
+        UsageAttribution.forRequester("peer-c/desk", () -> model.call(prompt));
+
+        assertThat(recorded).singleElement().satisfies(u -> {
+            assertThat(u.model()).isEqualTo("gemma4-26b");
+            assertThat(u.requestedModel()).isEqualTo("qwen3.8-27b");
+            assertThat(u.cacheReadTokens()).isEqualTo(64);
+            assertThat(u.cacheWriteTokens()).isEqualTo(16);
+            assertThat(u.requester()).isEqualTo("peer-c/desk");
+        });
+        assertThat(UsageAttribution.requester()).isEmpty(); // unbound after the call
     }
 
     @Test

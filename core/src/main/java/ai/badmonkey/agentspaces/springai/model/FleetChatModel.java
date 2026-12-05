@@ -37,7 +37,6 @@ import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
-import org.springframework.ai.model.tool.ToolCallingChatOptions;
 import org.springframework.scheduling.TaskScheduler;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
@@ -125,13 +124,15 @@ public class FleetChatModel implements ChatModel {
     }
 
     /**
-     * Tool-calling options: {@code ChatClient} attaches the caller's tools only
-     * to a {@code ToolCallingChatOptions} builder, so the tool definitions reach
-     * the request.
+     * Tool-calling options with provider extras: {@code ChatClient} attaches the
+     * caller's tools only to a {@code ToolCallingChatOptions} builder, so the tool
+     * definitions reach the request, and merges the caller's extras (a
+     * {@link FleetChatOptions}'s, or a provider's extra body) into
+     * {@code WireOptions.extra}.
      */
     @Override
     public ChatOptions getOptions() {
-        return ToolCallingChatOptions.builder().model(defaultModel.isBlank() ? null : defaultModel).build();
+        return FleetChatOptions.builder().model(defaultModel.isBlank() ? null : defaultModel).build();
     }
 
     @Override

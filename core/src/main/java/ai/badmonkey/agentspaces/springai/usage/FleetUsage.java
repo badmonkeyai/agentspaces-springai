@@ -78,6 +78,8 @@ public class FleetUsage implements UsageSink {
     private final Map<String, LongAdder> byAgent = new ConcurrentHashMap<>();
     private final Map<String, LongAdder> promptByModel = new ConcurrentHashMap<>();
     private final Map<String, LongAdder> completionByModel = new ConcurrentHashMap<>();
+    private final Map<String, LongAdder> cacheReadByModel = new ConcurrentHashMap<>();
+    private final Map<String, LongAdder> cacheWriteByModel = new ConcurrentHashMap<>();
     private final AtomicBoolean warned = new AtomicBoolean();
     private volatile String peer = "";
 
@@ -101,6 +103,8 @@ public class FleetUsage implements UsageSink {
         byModel.computeIfAbsent(usage.model(), k -> new LongAdder()).add(usage.totalTokens());
         promptByModel.computeIfAbsent(usage.model(), k -> new LongAdder()).add(usage.promptTokens());
         completionByModel.computeIfAbsent(usage.model(), k -> new LongAdder()).add(usage.completionTokens());
+        cacheReadByModel.computeIfAbsent(usage.model(), k -> new LongAdder()).add(usage.cacheReadTokens());
+        cacheWriteByModel.computeIfAbsent(usage.model(), k -> new LongAdder()).add(usage.cacheWriteTokens());
         if (usage.peer() != null && !usage.peer().isBlank()) {
             peer = usage.peer();
         }
@@ -126,7 +130,8 @@ public class FleetUsage implements UsageSink {
         byModel.forEach((model, total) -> metrics.write(new ModelUsageTotal(model, peer,
                 promptByModel.getOrDefault(model, new LongAdder()).sum(),
                 completionByModel.getOrDefault(model, new LongAdder()).sum(),
-                total.sum(), sinceMillis), lease));
+                total.sum(), sinceMillis, cacheReadByModel.getOrDefault(model, new LongAdder()).sum(),
+                cacheWriteByModel.getOrDefault(model, new LongAdder()).sum()), lease));
     }
 
     /**

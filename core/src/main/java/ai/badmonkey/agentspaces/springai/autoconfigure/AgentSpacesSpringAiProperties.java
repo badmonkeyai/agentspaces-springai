@@ -225,31 +225,74 @@ public record AgentSpacesSpringAiProperties(
     }
 
     /**
-     * F3: chat memory in a replicated space.
+     * Session memory in a replicated space (srad/agentspaces-springai-agent.md SAA-M-03, after spring-ai-2.md §11.3):
+     * Spring AI 2.1's session log, which replaces F3's chat memory in 0.8.0.
      *
-     * @param enabled        register the repository and the memory advisor
-     * @param space          the space that holds conversation snapshots
-     * @param ttl            snapshot lease
-     * @param conversationId the default conversation key
-     * @param maxMessages    the message window
+     * @param enabled          register the session repository, the session service and the session advisors
+     * @param space            the space that holds the sessions
+     * @param ttl              a session's time to live; unset, {@code spring.ai.session.time-to-live} when that is set,
+     *                         else 24 hours. Also how long entries of a session without an expiry live
+     * @param conversationId   the default session key
+     * @param maxMessages      deprecated alias of {@code window}, kept for 0.7.0 configurations
+     * @param window           the newest events the model sees, widened to whole turns; 0 = the whole active view
+     * @param compaction       when and how a long session is compacted
+     * @param snapshotFallback read a session with no events from its newest F3 {@code ConversationSnapshot} once, and
+     *                         rewrite it as events; removed in 0.9.0
      */
     public record Memory(
             @DefaultValue("false") boolean enabled,
             @DefaultValue("conversations") String space,
-            @DefaultValue("24h") Duration ttl,
+            Duration ttl,
             @DefaultValue("take") ConversationIdMode conversationId,
-            @DefaultValue("20") int maxMessages) {
+            @Deprecated Integer maxMessages,
+            @DefaultValue("20") int window,
+            @DefaultValue Compaction compaction,
+            @DefaultValue("true") boolean snapshotFallback) {
 
         /** Validates the values. */
         public Memory {
-            positive(ttl, "agentspaces.springai.memory.ttl");
-            if (maxMessages < 1) {
-                throw new IllegalArgumentException("agentspaces.springai.memory.max-messages must be positive");
+            if (ttl != null) {
+                positive(ttl, "agentspaces.springai.memory.ttl");
+            }
+            if (maxMessages != null) {
+                if (maxMessages < 1) {
+                    throw new IllegalArgumentException("agentspaces.springai.memory.max-messages must be positive");
+                }
+                window = maxMessages;
+            }
+            if (window < 0) {
+                throw new IllegalArgumentException("agentspaces.springai.memory.window must not be negative");
             }
         }
 
         static Memory defaults() {
-            return new Memory(false, "conversations", Duration.ofHours(24), ConversationIdMode.TAKE, 20);
+            return new Memory(false, "conversations", null, ConversationIdMode.TAKE, null, 20,
+                    new Compaction(null, null, false, false), true);
+        }
+    }
+
+    /**
+     * Session compaction: when a session grows past {@code turns} turns, the older ones are replaced by a boundary
+     * that keeps the newest {@code keep-turns}, and, with {@code summarize}, a summary the application's chat model
+     * writes (the fleet's model when F4 is on).
+     *
+     * @param turns     compact after this many turns; unset = never
+     * @param keepTurns the newest turns a compaction keeps; unset = half of {@code turns}
+     * @param summarize summarize the compacted turns with the application's chat model
+     * @param async     compact after the reply instead of before it
+     */
+    public record Compaction(Integer turns, Integer keepTurns, @DefaultValue("false") boolean summarize,
+                             @DefaultValue("false") boolean async) {
+
+        /** Validates the values. */
+        public Compaction {
+            if (turns != null && turns < 1) {
+                throw new IllegalArgumentException("agentspaces.springai.memory.compaction.turns must be positive");
+            }
+            if (keepTurns != null && keepTurns < 1) {
+                throw new IllegalArgumentException(
+                        "agentspaces.springai.memory.compaction.keep-turns must be positive");
+            }
         }
     }
 
@@ -307,6 +350,26 @@ public record AgentSpacesSpringAiProperties(
     }
 
     /**
+     * Provider extras on a model server (srad/agentspaces-springai-agent.md §3.11): request options Spring AI's
+     * portable options do not name, such as {@code chat_template_kwargs}. Model names with dots or colons go in
+     * brackets: {@code agentspaces.springai.model-server.extras.allowed.[qwen3:8b]=chat_template_kwargs}.
+     *
+     * @param allowed  model to the extra keys a request may set; a key with a default is accepted too. Credential and
+     *                 redirect keys ({@code api_key}, {@code base_url}, any {@code *_key} or {@code *_token}) are
+     *                 refused always
+     * @param defaults model to the extras applied to every request for it; a non-string value as JSON
+     */
+    public record Extras(@DefaultValue Map<String, List<String>> allowed,
+                         @DefaultValue Map<String, Map<String, String>> defaults) {
+
+        /** Copies the maps. */
+        public Extras {
+            allowed = Map.copyOf(allowed);
+            defaults = Map.copyOf(defaults);
+        }
+    }
+
+    /**
      * F4, serving side.
      *
      * @param enabled         serve requests with this peer's ChatModel beans
@@ -321,6 +384,7 @@ public record AgentSpacesSpringAiProperties(
      * @param responseLease   lease of response entries
      * @param concurrency     how many requests this server works at once
      * @param modelBeans      model name to ChatModel bean name, when several providers are present
+     * @param extras          provider extras accepted from requests and applied by default, per model
      */
     public record ModelServer(
             @DefaultValue("false") boolean enabled,
@@ -334,7 +398,8 @@ public record AgentSpacesSpringAiProperties(
             @DefaultValue("2m") Duration chunkLease,
             @DefaultValue("10m") Duration responseLease,
             @DefaultValue("4") int concurrency,
-            @DefaultValue Map<String, String> modelBeans) {
+            @DefaultValue Map<String, String> modelBeans,
+            @DefaultValue Extras extras) {
 
         /** Validates the values. */
         public ModelServer {
@@ -357,7 +422,7 @@ public record AgentSpacesSpringAiProperties(
         static ModelServer defaults() {
             return new ModelServer(false, "model-requests", List.of(), Routing.MODEL, Map.of(),
                     Duration.ofMinutes(2), Duration.ofMillis(100), 32, Duration.ofMinutes(2),
-                    Duration.ofMinutes(10), 4, Map.of());
+                    Duration.ofMinutes(10), 4, Map.of(), new Extras(Map.of(), Map.of()));
         }
     }
 
