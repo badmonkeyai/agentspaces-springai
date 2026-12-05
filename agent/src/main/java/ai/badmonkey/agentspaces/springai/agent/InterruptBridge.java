@@ -178,9 +178,10 @@ final class InterruptBridge implements AutoCloseable {
             deskIssuer = desk.issuer().value();
             askId = ask.invocationId();
         }
+        String questionId = askId.isEmpty() ? java.util.UUID.randomUUID().toString() : askId;
         AgentInterrupt interrupt = new AgentInterrupt(runId, serving.name(), sessionId, e.getPath(), question,
                 payloadJson, answerType, shape.name(), deskId, deskIssuer, askId, AgentInterrupt.WAITING,
-                serving.onReject(), replyTags, Instant.now());
+                serving.onReject(), replyTags, Instant.now(), questionId);
         if (!store.markInterrupted(runId, keep)) {
             // no checkpoint was saved before the question, so no answer could resume the run
             cancelAsk(interrupt);
@@ -192,7 +193,7 @@ final class InterruptBridge implements AutoCloseable {
         LOG.log(System.Logger.Level.INFO, runId + ": interrupted at " + e.getPath() + "; "
                 + (deskId.isEmpty() ? "the caller answers" : "asked desk " + deskId) + " (kept " + keep + ")");
         return Tagged.of(new AgentInterrupted(runId, serving.name(), question, answerType, payloadJson,
-                deskId.isEmpty() ? "caller" : serving.answerFrom(), deskId), replyTags);
+                deskId.isEmpty() ? "caller" : serving.answerFrom(), deskId, questionId), replyTags);
     }
 
     /** The interrupt's resume type and how an answer maps to it (§3.5). */

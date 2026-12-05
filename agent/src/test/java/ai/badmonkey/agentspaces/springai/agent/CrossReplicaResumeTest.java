@@ -96,6 +96,41 @@ public class CrossReplicaResumeTest {
         return GraphAgent.builder(graph).name("desk").description("Rebooks a disrupted trip").build();
     }
 
+    /** triage, enrich, then options, where the first replica hangs. */
+    private Agent<Disruption, Option> threeSteps(String carrier, boolean hang, AtomicInteger enrichRuns) {
+        Graph<Disruption, Option> graph = Graph.builder().inputType(Disruption.class).outputType(Option.class)
+                .build(g -> {
+                    Node<Disruption, Disruption> triage = Node.builder("triage").inputType(Disruption.class)
+                            .outputType(Disruption.class).action(d -> {
+                                triageRuns.incrementAndGet();
+                                return d;
+                            }).build();
+                    Node<Disruption, Disruption> enrich = Node.builder("enrich").inputType(Disruption.class)
+                            .outputType(Disruption.class).action(d -> {
+                                enrichRuns.incrementAndGet();
+                                return d;
+                            }).build();
+                    Node<Disruption, Option> options = Node.builder("options").inputType(Disruption.class)
+                            .outputType(Option.class).action(d -> {
+                                if (hang) {
+                                    hungInOptions.countDown();
+                                    try {
+                                        Thread.sleep(Duration.ofSeconds(60));
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                        throw new IllegalStateException("stopped", e);
+                                    }
+                                }
+                                return new Option(d.trip(), carrier);
+                            }).build();
+                    g.edge(g.start, triage);
+                    g.edge(triage, enrich);
+                    g.edge(enrich, options);
+                    g.edge(options, g.end);
+                });
+        return GraphAgent.builder(graph).name("desk").description("Rebooks a disrupted trip").build();
+    }
+
     private static AgentServing serving(String version, String from) {
         return AgentServing.of("disruption-desk", Disruption.class, Option.class).withSpace("desk")
                 .withLease(Duration.ofSeconds(2)).withVersion(version, from);
@@ -142,6 +177,43 @@ public class CrossReplicaResumeTest {
         call.join(Duration.ofSeconds(60));
         assertThat(outcome.get()).isEqualTo(new Option("T1", "B"));
         assertThat(triageRuns).as("triage ran once: the second replica resumed after it").hasValue(1);
+    }
+
+    /**
+     * SAA-Q-REL-02, a spoiler: the newest checkpoint has not reached the replica that takes the run over (the spoiler
+     * withholds it). That replica resumes from the previous checkpoint, which a save keeps, and re-runs one step:
+     * triage runs once, enrich twice.
+     */
+    @Test
+    @Timeout(120)
+    void aLateNewestCheckpointMeansTheNextReplicaReRunsOneStep() throws Exception {
+        TcpFleet.Peer a = fleet.peer(0);
+        TcpFleet.Peer b = fleet.peer(a.port());
+        TcpFleet.Peer caller = fleet.peer(a.port());
+        AtomicInteger enrichRuns = new AtomicInteger();
+        fleet.closeLater(new FleetAgentServer(a.group()).serve(threeSteps("A", true, enrichRuns),
+                serving("1.0.0", null)));
+        AtomicReference<Object> outcome = new AtomicReference<>();
+        Thread call = callAndHang(a, caller, outcome);
+        Template<AgentCheckpoint> all = Template.of(AgentCheckpoint.class);
+        long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        while (a.checkpoints().readAll(all, 10).stream().noneMatch(c -> c.seq() == 2)
+                && System.nanoTime() < deadline) {
+            Thread.sleep(50);
+        }
+        // The previous checkpoint is kept beside the newest.
+        assertThat(a.checkpoints().readAll(all, 10)).extracting(AgentCheckpoint::seq).contains(1L, 2L);
+
+        // The spoiler: the newest copy is late, so the next replica does not have it.
+        assertThat(a.checkpoints().take(all.where("seq", ai.badmonkey.agentspaces.api.space.Matchers.eq(2L)),
+                ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofMinutes(5)), Duration.ofSeconds(5))).isPresent();
+        fleet.closeLater(new FleetAgentServer(b.group()).serve(threeSteps("B", false, enrichRuns),
+                serving("1.0.0", null)));
+        call.join(Duration.ofSeconds(60));
+
+        assertThat(outcome.get()).isEqualTo(new Option("T1", "B"));
+        assertThat(triageRuns).as("triage ran once: the previous checkpoint was there").hasValue(1);
+        assertThat(enrichRuns).as("one step re-ran").hasValue(2);
     }
 
     @Test

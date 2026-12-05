@@ -53,6 +53,7 @@ public final class FleetAgents {
     private volatile Duration timeout = DEFAULT_TIMEOUT;
     private volatile Duration writeLease = DEFAULT_WRITE_LEASE;
     private volatile Correlation fallback = Correlation.sharedFields();
+    private volatile String callerPeer = "";
 
     /**
      * A catalogue over any source of targets; {@link #over(AgentSpaces.GroupContext, PeerId)} is the usual one.
@@ -75,8 +76,10 @@ public final class FleetAgents {
         Objects.requireNonNull(self, "self");
         // Built at the first call, so the catalogue can be made before the group's discovery is wired.
         java.util.concurrent.atomic.AtomicReference<RemoteActions> actions = new java.util.concurrent.atomic.AtomicReference<>();
-        return new FleetAgents(() -> actions.updateAndGet(a -> a != null ? a : RemoteActions.over(group, self))
-                .available().stream().map(FleetTarget::of).toList());
+        FleetAgents agents = new FleetAgents(() -> actions.updateAndGet(a -> a != null ? a
+                        : RemoteActions.over(group, self)).available().stream().map(FleetTarget::of).toList());
+        agents.callerPeer = self.value();
+        return agents;
     }
 
     /**
@@ -85,6 +88,29 @@ public final class FleetAgents {
      * @param actions the registry
      * @return the catalogue
      */
+    /**
+     * {@link #over(AgentSpaces.GroupContext, PeerId)}, with this peer's own cards too: a graph may call an agent
+     * served in this very process (a served agent, an Embabel action), through the space as it calls any other, so
+     * whichever replica holds the work, this one included, answers it.
+     *
+     * @param group the group
+     * @param self  this peer, named on every call ({@link FleetAgent#CALLER_PEER_TAG})
+     * @return the catalogue
+     */
+    public static FleetAgents overIncludingOwn(AgentSpaces.GroupContext group, PeerId self) {
+        Objects.requireNonNull(group, "group");
+        Objects.requireNonNull(self, "self");
+        java.util.concurrent.atomic.AtomicReference<RemoteActions> actions = new java.util.concurrent.atomic.AtomicReference<>();
+        // RemoteActions leaves out the cards of the peer it is given; a peer no card names leaves out none.
+        FleetAgents agents = new FleetAgents(() -> actions.updateAndGet(a -> a != null ? a
+                        : RemoteActions.over(group, NO_PEER)).available().stream().map(FleetTarget::of).toList());
+        agents.callerPeer = self.value();
+        return agents;
+    }
+
+    /** A peer id no card carries. */
+    private static final PeerId NO_PEER = PeerId.of("none:include-own-cards");
+
     public static FleetAgents over(RemoteActions actions) {
         Objects.requireNonNull(actions, "actions");
         return new FleetAgents(() -> actions.available().stream().map(FleetTarget::of).toList());
@@ -132,7 +158,8 @@ public final class FleetAgents {
         String description = resolve(action, in, out).map(FleetTarget::description)
                 .orElse("Fleet action " + action + ": takes a " + in.getSimpleName() + " and returns a "
                         + out.getSimpleName());
-        return new FleetAgent<>(action, description, in, out, resolver, timeout, Lease.of(writeLease), fallback);
+        return new FleetAgent<>(action, description, in, out, resolver, timeout, Lease.of(writeLease), fallback,
+                null, callerPeer);
     }
 
     /**
@@ -160,9 +187,18 @@ public final class FleetAgents {
 
     /** The live target for an action, if any card offers it with these types. */
     Optional<FleetTarget> resolve(String action, Class<?> in, Class<?> out) {
-        for (FleetTarget target : targets.get()) {
+        List<FleetTarget> live = targets.get();
+        for (FleetTarget target : live) {
             if (target.inputType() == in && target.outputType() == out && target.answersTo(action)) {
-                return Optional.of(target);
+                // every replica of the agent may answer: an untagged result counts from any of their peers
+                java.util.Set<String> replicas = new java.util.HashSet<>();
+                for (FleetTarget other : live) {
+                    if (other.agent().equals(target.agent()) && other.inputType() == in && other.outputType() == out
+                            && other.answersTo(action)) {
+                        replicas.addAll(other.issuerPeers());
+                    }
+                }
+                return Optional.of(target.issuerPeers().isEmpty() ? target : target.withIssuerPeers(replicas));
             }
         }
         return Optional.empty();

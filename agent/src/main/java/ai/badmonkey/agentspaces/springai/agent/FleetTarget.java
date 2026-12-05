@@ -36,13 +36,17 @@ import java.util.Objects;
  * @param taskSpace   the space the input is written to
  * @param resultSpace the space the result is awaited in
  * @param addressTags the tags the action's kind requires on its input ({@code aspace.action} for an implied take)
+ * @param servedAgent whether the card is a served Spring AI Agent's, which a cancel asks to stop (SAA-C-04)
+ * @param issuerPeers the peers that publish this agent's card (its replicas), whose workers write its results; empty
+ *                    when unknown
  */
 public record FleetTarget(String action, String agent, String remoteName, String description,
                           Class<?> inputType, Class<?> outputType, Space taskSpace, Space resultSpace,
-                          Map<String, String> addressTags) {
+                          Map<String, String> addressTags, boolean servedAgent, java.util.Set<String> issuerPeers) {
 
     public FleetTarget {
         Objects.requireNonNull(action, "action");
+        issuerPeers = issuerPeers == null ? java.util.Set.of() : java.util.Set.copyOf(issuerPeers);
         Objects.requireNonNull(agent, "agent");
         Objects.requireNonNull(inputType, "inputType");
         Objects.requireNonNull(outputType, "outputType");
@@ -56,6 +60,13 @@ public record FleetTarget(String action, String agent, String remoteName, String
         addressTags = addressTags == null ? Map.of() : Map.copyOf(addressTags);
     }
 
+    /** A target whose card does not say it is a served Spring AI Agent. */
+    public FleetTarget(String action, String agent, String remoteName, String description, Class<?> inputType,
+                       Class<?> outputType, Space taskSpace, Space resultSpace, Map<String, String> addressTags) {
+        this(action, agent, remoteName, description, inputType, outputType, taskSpace, resultSpace, addressTags,
+                false, java.util.Set.of());
+    }
+
     /**
      * Adapts a live remote action.
      *
@@ -65,7 +76,16 @@ public record FleetTarget(String action, String agent, String remoteName, String
     public static FleetTarget of(RemoteAction action) {
         return new FleetTarget(action.declared().map(CardAction::name).orElse(action.name()),
                 action.card().agent().localName(), action.name(), action.description(), action.inputType(),
-                action.outputType(), action.taskSpace(), action.resultSpace(), action.tags());
+                action.outputType(), action.taskSpace(), action.resultSpace(), action.tags(),
+                "spring-ai-agent".equals(action.card().costHints() == null ? null
+                        : action.card().costHints().get(FleetAgentServer.FRAMEWORK)),
+                java.util.Set.of(action.card().issuer().value()));
+    }
+
+    /** This target, answered by the given peers' workers: every replica that publishes the agent's card. */
+    public FleetTarget withIssuerPeers(java.util.Set<String> peers) {
+        return new FleetTarget(action, agent, remoteName, description, inputType, outputType, taskSpace, resultSpace,
+                addressTags, servedAgent, peers);
     }
 
     /**

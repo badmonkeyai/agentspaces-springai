@@ -91,6 +91,17 @@ final class SdkA2aPartner implements AutoCloseable {
                 .skills(List.of(AgentSkill.builder().id(name).name(name).description("answers " + name)
                         .tags(List.of("partner")).build()))
                 .supportedInterfaces(List.of(new AgentInterface("JSONRPC", url))).build();
+        // The SDK's builder fixes the blocking waits at 5 s (agent) and 2 s (event consumption), configurable only
+        // through its CDI config provider; a loaded build machine can pass 2 s, so this test host allows 30 s.
+        for (String wait : new String[] {"agentCompletionTimeoutSeconds", "consumptionCompletionTimeoutSeconds"}) {
+            try {
+                java.lang.reflect.Field field = DefaultRequestHandler.class.getDeclaredField(wait);
+                field.setAccessible(true);
+                field.setInt(requests, 30);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("the A2A SDK's " + wait + " moved", e);
+            }
+        }
         JSONRPCHandler handler = new JSONRPCHandler(card, requests, executor);
         SdkA2aPartner partner = new SdkA2aPartner(server, executor, handler, card);
         server.createContext("/", partner::serve);

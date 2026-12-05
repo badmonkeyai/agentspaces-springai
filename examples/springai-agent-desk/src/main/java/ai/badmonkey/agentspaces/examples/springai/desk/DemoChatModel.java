@@ -30,7 +30,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** The demo's model: triage reads the flight and the cause out of the traveller's words, as JSON. */
-final class DemoChatModel implements ChatModel {
+public final class DemoChatModel implements ChatModel {
 
     private static final Pattern FLIGHT = Pattern.compile("\\b([A-Z]{2}\\d{2,4})\\b");
 

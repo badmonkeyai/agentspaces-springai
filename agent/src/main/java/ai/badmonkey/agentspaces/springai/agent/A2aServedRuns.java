@@ -73,7 +73,8 @@ public final class A2aServedRuns implements A2aRunProtocol {
     public void answer(Space space, String taskId, String valueJson, Map<String, String> tags) {
         AgentInterrupted interrupted = waiting(space, taskId).orElseThrow(() ->
                 new IllegalStateException("task " + taskId + " has no run waiting for an answer"));
-        space.write(new AgentResume(interrupted.runId(), interrupted.agent(), valueJson, ""), CUE_LEASE, tags);
+        space.write(new AgentResume(interrupted.runId(), interrupted.agent(), valueJson, interrupted.questionId()),
+                CUE_LEASE, tags);
         // the task works again: the question it showed is answered
         space.take(tagged(AgentInterrupted.class, taskId).where("runId", Matchers.eq(interrupted.runId())),
                 Lease.of(Duration.ofSeconds(30)), Duration.ZERO).ifPresent(space::complete);

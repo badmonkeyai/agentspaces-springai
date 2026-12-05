@@ -46,8 +46,9 @@ import java.util.function.Predicate;
  * completed step.
  *
  * <ul>
- *   <li><b>One live checkpoint per run.</b> A save writes the next {@code seq}; superseded entries are taken in the
- *   background (or lapse with their lease), and a read takes the highest {@code seq}.</li>
+ *   <li><b>Two live checkpoints per run.</b> A save writes the next {@code seq} and keeps the previous one; older
+ *   entries are taken in the background (or lapse with their lease). A read takes the highest {@code seq}, so a
+ *   replica the newest copy has not reached yet resumes from the one before and re-runs one step (SAA-Q-REL-02).</li>
  *   <li><b>Trusted writers only.</b> A read ignores, and counts, a checkpoint written by an agent the trust rule
  *   refuses: this replica, or a member whose card serves the same name (SAA-K-07).</li>
  *   <li><b>Bounded.</b> A body over {@code maxBytes} fails the save naming the cap (SAA-Q-SEC-05). A space configured
@@ -141,7 +142,9 @@ public final class SpaceCheckpointStore implements CheckpointStore {
         space.write(checkpoint, Lease.of(lease), Map.of(RUN_TAG, run));
         writes.incrementAndGet();
         bytes.addAndGet(body.length);
-        Thread.ofVirtual().name("checkpoint-supersede-" + run).start(() -> takeAll(run, seq));
+        // keep the previous checkpoint too: a replica that has not yet received this one resumes from the one
+        // before, re-running one step rather than the whole run (SAA-Q-REL-02)
+        Thread.ofVirtual().name("checkpoint-supersede-" + run).start(() -> takeAll(run, seq - 1));
     }
 
     @Override

@@ -55,3 +55,4 @@ peer.keys/
 
 # CI checks the AgentSpaces core out beside the build
 /agentspaces-core/
+examples/springai-agent-desk/docker/build/

@@ -92,15 +92,16 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
     private final Lease writeLease;
     private final Correlation fallback;
     private final String session;
+    private final String callerPeer;
 
     FleetAgent(String actionName, String description, Class<I> inputType, Class<O> outputType,
                Supplier<Optional<FleetTarget>> resolver, Duration timeout, Lease writeLease, Correlation fallback) {
-        this(actionName, description, inputType, outputType, resolver, timeout, writeLease, fallback, null);
+        this(actionName, description, inputType, outputType, resolver, timeout, writeLease, fallback, null, "");
     }
 
-    private FleetAgent(String actionName, String description, Class<I> inputType, Class<O> outputType,
-                       Supplier<Optional<FleetTarget>> resolver, Duration timeout, Lease writeLease,
-                       Correlation fallback, String session) {
+    FleetAgent(String actionName, String description, Class<I> inputType, Class<O> outputType,
+               Supplier<Optional<FleetTarget>> resolver, Duration timeout, Lease writeLease, Correlation fallback,
+               String session, String callerPeer) {
         super(actionName, description, ParameterizedTypeReference.forType(inputType),
                 ParameterizedTypeReference.forType(outputType), Map.of(), ExecutionPipeline.builder().build());
         this.actionName = Objects.requireNonNull(actionName, "actionName");
@@ -111,7 +112,15 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         this.writeLease = Objects.requireNonNull(writeLease, "writeLease");
         this.fallback = Objects.requireNonNull(fallback, "fallback");
         this.session = session;
+        this.callerPeer = callerPeer == null ? "" : callerPeer;
     }
+
+    /**
+     * The tag naming the peer that called: a served run takes cancels and answers only from it or from the serving's
+     * own replicas. The caller chooses it and signs it with the input, so naming another peer only lets that peer
+     * cancel the caller's own run.
+     */
+    public static final String CALLER_PEER_TAG = "aspace.caller-peer";
 
     /** The tag that names the conversation a call belongs to; a served agent with {@code session=entry} keeps it. */
     public static final String SESSION_TAG = "aspace.session";
@@ -129,7 +138,7 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
             throw new IllegalArgumentException("sessionId must not be blank");
         }
         return new FleetAgent<>(actionName, getDescription(), inputType, outputType, resolver, timeout, writeLease,
-                fallback, sessionId);
+                fallback, sessionId, callerPeer);
     }
 
     /** The action this agent calls. */
@@ -172,6 +181,9 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         String reply = UUID.randomUUID().toString();
         Map<String, String> tags = new LinkedHashMap<>(target.addressTags());
         tags.put(REPLY_TAG, reply);
+        if (!callerPeer.isEmpty()) {
+            tags.put(CALLER_PEER_TAG, callerPeer);
+        }
         tags.put(CORRELATION_TAG, correlationKey(context));
         if (session != null) {
             tags.put(SESSION_TAG, session);
@@ -207,7 +219,7 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         }
         publish(context, FleetCallEvent.Kind.RESUMED, target.agent(), remote.runId(), "");
         return Optional.of(await(target, new AgentResume(remote.runId(), remote.agent(),
-                InterruptBridge.json(value), ""), null, tags, reply, context));
+                InterruptBridge.json(value), remote.questionId()), null, tags, reply, context));
     }
 
     /** Writes an entry (an input, or a resume) and waits for the result that answers it. */
@@ -221,7 +233,7 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         // Subscribe before the write, so no result can slip between the write and the watch.
         Subscription subscription = target.resultSpace().notify(results, (SpaceEvent<O> event) -> {
             if (event.kind() == SpaceEvent.Kind.WRITTEN && !before.contains(event.entryId())
-                    && answers(input, reply, event.tags(), event.entry())) {
+                    && answers(target, input, reply, event.tags(), event.issuer(), event.entry())) {
                 answer.compareAndSet(null, event.entry());
                 arrived.run();
             }
@@ -310,7 +322,9 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
                     + "' for entry " + entryId + " within " + timeout + " (action '" + actionName + "')");
         } catch (InterruptedException e) {
             if (written != null) {
-                withdrawIfOffered(target, written, reply, context, written.entryId().toString());
+                if (!withdrawIfOffered(target, written, reply, context, written.entryId().toString())) {
+                    cancelServedRun(target, written.entryId().toString(), context);
+                }
             }
             publish(context, FleetCallEvent.Kind.CANCELLED, target.agent(),
                     written == null ? "" : written.entryId().toString(), "");
@@ -345,20 +359,33 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         }
     }
 
-    /** Whether a result answers this call: by its reply tag when it carries one, else by the fallback correlation. */
-    private boolean answers(I input, String reply, Map<String, String> tags, Object candidate) {
+    /**
+     * Whether a result answers this call: by its reply tag when it carries one. Without one (a worker that copies no
+     * tags), only a result written on a peer serving the called agent (any of its replicas) counts, by the fallback
+     * correlation: parallel branches that send the same input to other agents would otherwise take their answers.
+     */
+    private boolean answers(FleetTarget target, I input, String reply, Map<String, String> tags,
+                            ai.badmonkey.agentspaces.common.id.AgentId writer, Object candidate) {
         if (!outputType.isInstance(candidate)) {
             return false;
         }
         String tagged = tags == null ? null : tags.get(REPLY_TAG);
-        return tagged != null ? tagged.equals(reply) : input != null && fallback.matches(input, candidate);
+        if (tagged != null) {
+            return tagged.equals(reply);
+        }
+        if (writer != null && !target.issuerPeers().isEmpty()
+                && !target.issuerPeers().contains(writer.peer().value())) {
+            return false; // another agent's answer: a parallel branch asking another agent the same thing
+        }
+        return input != null && fallback.matches(input, candidate);
     }
 
     /** The poll backstop: covers a subscription that lapsed mid-wait. */
     private O backstop(FleetTarget target, Template<O> results, Set<EntryId> before, I input, String reply) {
         try {
             for (Space.Entry<O> entry : target.resultSpace().readAllEntries(results, 1_000)) {
-                if (!before.contains(entry.entryId()) && answers(input, reply, entry.tags(), entry.value())) {
+                if (!before.contains(entry.entryId())
+                        && answers(target, input, reply, entry.tags(), entry.issuer(), entry.value())) {
                     return entry.value();
                 }
             }
@@ -380,16 +407,40 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
     }
 
     /** Takes the input back when no worker holds it; a claimed input is left to its worker (SAA-C-04). */
-    private void withdrawIfOffered(FleetTarget target, EntryHandle written, String reply, ExecutionContext context,
-                                   String entryId) {
+    private boolean withdrawIfOffered(FleetTarget target, EntryHandle written, String reply,
+                                      ExecutionContext context, String entryId) {
         boolean wasInterrupted = Thread.interrupted(); // read the space without the interrupt in the way
         try {
             if (holdOf(target, reply) == LeaseKind.WRITE) {
                 written.cancel();
                 publish(context, FleetCallEvent.Kind.WITHDRAWN, target.agent(), entryId, "");
+                return true;
             }
+            return false;
         } catch (RuntimeException e) {
-            // Best effort: an input left behind lapses with its write lease.
+            return false; // best effort: an input left behind lapses with its write lease
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
+     * A served Spring AI Agent that claimed the input runs it as {@code <agent>:<entry id>}: ask it to stop
+     * (SAA-C-04), so a cancelled run or a losing branch leaves no remote run, and no desk ask, behind. Other claimed
+     * work runs to completion and its result lapses unread.
+     */
+    private void cancelServedRun(FleetTarget target, String entryId, ExecutionContext context) {
+        if (!target.servedAgent()) {
+            return;
+        }
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            target.taskSpace().write(new AgentCancel(target.agent() + ":" + entryId, "", target.agent(),
+                    "run " + context.getRunId().runId()), Lease.of(Duration.ofMinutes(10)));
+        } catch (RuntimeException e) {
+            // Best effort: the remote run then finishes and its result lapses unread.
         } finally {
             if (wasInterrupted) {
                 Thread.currentThread().interrupt();

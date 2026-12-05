@@ -40,11 +40,13 @@ import java.util.Objects;
  * @param onReject    what the desk's rejection does, as the serving said when the run was interrupted
  * @param replyTags   the tags the run's result carries back to its caller
  * @param asked       when the run was interrupted
+ * @param questionId  this question's id, which an answer names in {@link AgentResume#decisionRef()}: the desk ask's
+ *                    id when a desk was asked, else a fresh one; an answer naming another question is stale
  */
 public record AgentInterrupt(String runId, String agent, String sessionId, String path, String question,
                              String payloadJson, String answerType, String shape, String desk, String deskIssuer,
                              String askId, String state, String onReject, Map<String, String> replyTags,
-                             Instant asked) {
+                             Instant asked, String questionId) {
 
     /** Waiting for an answer. */
     public static final String WAITING = "waiting";
@@ -66,11 +68,20 @@ public record AgentInterrupt(String runId, String agent, String sessionId, Strin
         state = state == null ? WAITING : state;
         onReject = onReject == null || onReject.isBlank() ? "fail" : onReject;
         replyTags = replyTags == null ? Map.of() : Map.copyOf(replyTags);
+        questionId = questionId == null || questionId.isEmpty() ? askId : questionId;
+    }
+
+    /** The phase 6 shape: the question's id is the desk ask's, or none. */
+    public AgentInterrupt(String runId, String agent, String sessionId, String path, String question,
+                          String payloadJson, String answerType, String shape, String desk, String deskIssuer,
+                          String askId, String state, String onReject, Map<String, String> replyTags, Instant asked) {
+        this(runId, agent, sessionId, path, question, payloadJson, answerType, shape, desk, deskIssuer, askId, state,
+                onReject, replyTags, asked, null);
     }
 
     /** This interrupt, decided. */
     public AgentInterrupt decided() {
         return new AgentInterrupt(runId, agent, sessionId, path, question, payloadJson, answerType, shape, desk,
-                deskIssuer, askId, DECIDED, onReject, replyTags, asked);
+                deskIssuer, askId, DECIDED, onReject, replyTags, asked, questionId);
     }
 }

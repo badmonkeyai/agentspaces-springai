@@ -114,6 +114,38 @@ public class FleetAgentServerTest {
         return new FleetAgents(() -> List.of(target)).timeout(timeout).agent(serving, in, out);
     }
 
+    /**
+     * SAA-Q-PERF-03: a replica with no run in flight writes nothing on a cadence. After one run and its clean-up, the
+     * serving's space and the checkpoint space do not change for three take leases: no renewals, no checkpoint
+     * refreshes, no sweeps that write.
+     */
+    @Test
+    @Timeout(60)
+    void anIdleServingWritesNothing() throws Exception {
+        serve(agent("rail", Disruption.class, Option.class, FleetAgentServerTest::rail),
+                AgentServing.of("rail", Disruption.class, Option.class).withSpace("desk")
+                        .withLease(Duration.ofSeconds(1)));
+        assertThat(caller("rail", Disruption.class, Option.class, Duration.ofSeconds(20))
+                .result(new Disruption("T1", "storm")).output()).isEqualTo(new Option("T1", "rail for T1"));
+        assertThat(desk.changeSignals()).as("the space keeps a change counter").isNotEqualTo(-1);
+
+        // Let the run's own clean-up (result, superseded checkpoints) settle: quiet for one second.
+        long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+        long seenDesk;
+        long seenCheckpoints;
+        do {
+            seenDesk = desk.changeSignals();
+            seenCheckpoints = checkpoints.changeSignals();
+            Thread.sleep(1_000);
+        } while ((desk.changeSignals() != seenDesk || checkpoints.changeSignals() != seenCheckpoints)
+                && System.nanoTime() < deadline);
+
+        desk.awaitChange(seenDesk, Duration.ofSeconds(3)); // three leases of 1 s
+        assertThat(desk.changeSignals()).as("no write to the serving's space while idle").isEqualTo(seenDesk);
+        assertThat(checkpoints.changeSignals()).as("no write to the checkpoint space while idle")
+                .isEqualTo(seenCheckpoints);
+    }
+
     @Test
     @Timeout(30)
     void aServedAgentIsAFunctionOnItsOwnCardAndAnswersAFleetAgent() throws Exception {

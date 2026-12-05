@@ -153,8 +153,13 @@ public class InterruptFlowTest {
 
     /** Answers a run as a caller does: an AgentResume under a reply tag, and the result under the same tag. */
     private static Object answer(Space space, String runId, String valueJson) {
+        return answer(space, runId, valueJson, "");
+    }
+
+    /** Answers a run naming the question it answers. */
+    private static Object answer(Space space, String runId, String valueJson, String questionId) {
         String reply = UUID.randomUUID().toString();
-        space.write(new AgentResume(runId, SERVING, valueJson, ""), Lease.of(Duration.ofMinutes(5)),
+        space.write(new AgentResume(runId, SERVING, valueJson, questionId), Lease.of(Duration.ofMinutes(5)),
                 Map.of(FleetAgent.REPLY_TAG, reply));
         return awaitResult(space, reply);
     }
@@ -307,6 +312,33 @@ public class InterruptFlowTest {
                 .isPresent();
         Object answered = answer(c.desk(), asked.runId(), InterruptBridge.json(new Option("T1", "partner")));
         assertThat(answered).isEqualTo(new Option("T1", "partner confirmed by A"));
+    }
+
+    /**
+     * Only the run's caller (or a replica of the serving) answers it, and an answer names the question it answers: a
+     * stranger's answer and an answer to another question are refused, and the run keeps waiting for the right one.
+     */
+    @Test
+    @Timeout(120)
+    void aStrangersAnswerAndAnAnswerToAnotherQuestionAreRefused() throws Exception {
+        TcpFleet.Peer a = fleet.peer(0);
+        TcpFleet.Peer c = fleet.peer(a.port());
+        TcpFleet.Peer stranger = fleet.peer(a.port());
+        FleetAgentServer onA = new FleetAgentServer(a.group());
+        fleet.closeLater(onA.serve(askingForACarrier("A"), serving()));
+        AgentInterrupted asked = interruptOf(caller(c), new Disruption("T1", "storm"));
+        assertThat(asked.questionId()).isNotEmpty();
+        String right = InterruptBridge.json(new Option("T1", "partner"));
+
+        assertThat(answer(stranger.desk(), asked.runId(), right, asked.questionId()))
+                .isInstanceOfSatisfying(AgentFailed.class, f -> assertThat(f.reason())
+                        .contains("neither called this run nor serves it"));
+        assertThat(answer(c.desk(), asked.runId(), right, "an-earlier-question"))
+                .isInstanceOfSatisfying(AgentFailed.class, f -> assertThat(f.reason())
+                        .contains("a stale answer").contains(asked.questionId()));
+        assertThat(answer(c.desk(), asked.runId(), right, asked.questionId()))
+                .isEqualTo(new Option("T1", "partner confirmed by A"));
+        assertThat(onA.stats().refusedAnswers()).isEqualTo(2);
     }
 
     /** Entries a spoiler took out of a space, to write back later with the run's tag. */

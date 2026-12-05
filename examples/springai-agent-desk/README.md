@@ -35,6 +35,7 @@ offline on a scripted model.
 | `DemoChatModel.java` | The scripted model triage asks |
 | `python/rail_peer.py` | The Python peer: serves `rail`, and calls the desk on request |
 | `DeskFleetTest.java` | The acceptance test: the scenarios above, in order, with the Python peer |
+| `DeskRoles.java`, `compose.yaml`, `docker/` | One role per container, and the Docker Compose file |
 
 ## Run it
 
@@ -45,5 +46,24 @@ mvn -q -Pexamples -pl examples/springai-agent-desk test
 # the demo: Java only, with the rail stand-in
 mvn -q -Pexamples -pl examples/springai-agent-desk compile exec:java
 ```
+
+## Run it in containers
+
+`compose.yaml` runs each role in its own container: the approvals desk, two replicas, the Python rail peer and a
+caller that sends three travellers' messages and exits.
+
+```bash
+./docker/prepare.sh                                   # builds the jar and copies the Python client
+docker compose up --build --exit-code-from caller     # passes when all three are rebooked
+```
+
+- Every peer listens on `0.0.0.0` and advertises its service name (`agentspaces.advertise`), so peers in other
+  containers can dial it.
+- The approvals desk writes its card id to a shared volume, and the replicas read it there.
+- To watch a replica die mid-run, start everything but the caller, run the caller, and kill a replica while a run
+  is in its options step: `docker compose up -d --build approvals replica-a replica-b rail`, then
+  `docker compose run --rm caller`, then `docker compose kill replica-a`.
+
+The images copy the jars from your build, so install `agentspaces-springai` first.
 
 The guide's "Spring AI Agent on a fleet" section, and `docs/agents.md` in this repository, explain each piece.

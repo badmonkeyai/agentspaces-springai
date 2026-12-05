@@ -43,9 +43,10 @@ public record SpringAiAgentProperties(@DefaultValue("true") boolean enabled,
     }
 
     /**
-     * @param timeout how long a fleet call waits for its result (SAA-C-03)
+     * @param timeout    how long a fleet call waits for its result (SAA-C-03)
+     * @param includeOwn whether calls reach agents and actions this process serves too, through the space
      */
-    public record FleetAgentSettings(@DefaultValue("5m") Duration timeout) {
+    public record FleetAgentSettings(@DefaultValue("5m") Duration timeout, @DefaultValue("true") boolean includeOwn) {
     }
 
     /**

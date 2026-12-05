@@ -73,15 +73,15 @@ public final class FleetAgentServer {
     public static final String FRAMEWORK = "framework";
     /** Tags an input may carry that its result carries back. */
     public static final List<String> REPLY_TAGS = List.of(FleetAgent.REPLY_TAG, "aspace.session", "a2a.task",
-            FleetAgent.CORRELATION_TAG, "a2a.caller");
+            FleetAgent.CORRELATION_TAG, "a2a.caller", FleetAgent.CALLER_PEER_TAG);
 
     private static final System.Logger LOG = System.getLogger(FleetAgentServer.class.getName());
     private static final ThreadLocal<Integer> ATTEMPT = new ThreadLocal<>();
 
     private final AgentSpaces.GroupContext group;
     private final List<Supplier<Feature>> features = new ArrayList<>();
-    private final Map<String, Integer> attempts = new ConcurrentHashMap<>();
-    private final Map<String, Integer> resumeFailures = new ConcurrentHashMap<>();
+    private final Failures attempts = new Failures(() -> this.checkpoints.lease());
+    private final Failures resumeFailures = new Failures(() -> this.checkpoints.lease());
     private volatile CheckpointSettings checkpoints = CheckpointSettings.defaults();
     private volatile org.springframework.ai.session.SessionService sessions;
     private final List<SpaceCheckpointStore> stores = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -95,12 +95,13 @@ public final class FleetAgentServer {
     private final java.util.concurrent.atomic.AtomicLong forgedDecisions = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong refusedAnswers = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong lateCheckpoints = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong refusedCancels = new java.util.concurrent.atomic.AtomicLong();
     private final Map<String, Serving<?, ?>> servings = new ConcurrentHashMap<>();
     /** The runs this replica is executing: the thread to interrupt on a cancel, and the A2A task that started each. */
     private final Map<String, Active> active = new ConcurrentHashMap<>();
     private final Map<String, String> cancelledBy = new ConcurrentHashMap<>();
 
-    private record Active(Thread thread, String taskId, String serving) {
+    private record Active(Thread thread, String taskId, String serving, String callerPeer) {
     }
     private volatile ai.badmonkey.agentspaces.connect.hitl.HitlClient.Trust deskTrust =
             ai.badmonkey.agentspaces.connect.hitl.HitlClient.Trust.openCore();
@@ -127,10 +128,12 @@ public final class FleetAgentServer {
      * @param forgedDecisions      desk decisions ignored for a writer other than the desk's issuer (SAA-H-02)
      * @param refusedAnswers       answers refused for not decoding to the interrupt's type; the run keeps waiting
      * @param lateCheckpoints      answers left to lapse because the run's checkpoint had not arrived (SAA-Q-REL-04)
+     * @param refusedCancels       cancels ignored for a writer that neither called the run nor serves it
      */
     public record Stats(long runs, long resumes, long resumesAcrossBuilds, long lapses, long failedAnswers,
                         long checkpointWrites, long checkpointBytes, long untrustedCheckpoints, long interrupts,
-                        long answers, long forgedDecisions, long refusedAnswers, long lateCheckpoints) {
+                        long answers, long forgedDecisions, long refusedAnswers, long lateCheckpoints,
+                        long refusedCancels) {
     }
 
     /** A snapshot of the counters. */
@@ -139,7 +142,7 @@ public final class FleetAgentServer {
                 stores.stream().mapToLong(st -> st.writes.get()).sum(),
                 stores.stream().mapToLong(st -> st.bytes.get()).sum(),
                 stores.stream().mapToLong(st -> st.untrusted.get()).sum(), interrupted.get(), answered.get(),
-                forgedDecisions.get(), refusedAnswers.get(), lateCheckpoints.get());
+                forgedDecisions.get(), refusedAnswers.get(), lateCheckpoints.get(), refusedCancels.get());
     }
 
     /**
@@ -213,7 +216,9 @@ public final class FleetAgentServer {
         if (parts != null && parts.store() != null) {
             parts.bridge().start(bound::isRunning);
             Thread.ofVirtual().name("agent-resume-" + serving.name()).start(() -> resumeLoop(parts, bound));
-            watchCancels(parts, bound);
+        }
+        if (parts != null) {
+            watchCancels(parts, bound); // a running run is cancelled with or without checkpoints (SAA-A-06, C-04)
         }
         LOG.log(System.Logger.Level.INFO, "serving Spring AI Agent '" + serving.name() + "' ("
                 + serving.inputType().getSimpleName() + " -> " + serving.outputType().getSimpleName() + ") in "
@@ -279,7 +284,10 @@ public final class FleetAgentServer {
         TypedTake take = new TypedTake(serving.name(), serving.inputType(), serving.outputType(), serving.space(),
                 serving.lease().toString(), "1s", serving.concurrency(), description, CardAction.EMBABEL_ACTION, true,
                 List.of(), List.of(), "", (entry, context) -> run(parts, entry, context));
-        return new TypedTakes(serving.name(), description, List.of(), meta(serving, compatibility), List.of(take));
+        // One goal, the serving's name: goal planners (Embabel's, through its fleet bridge) plan toward a card's
+        // goals, so a served agent with none could be called but never planned toward.
+        return new TypedTakes(serving.name(), description, List.of(serving.name()), meta(serving, compatibility),
+                List.of(take));
     }
 
     @SuppressWarnings("unchecked")
@@ -314,13 +322,15 @@ public final class FleetAgentServer {
             }
             store.beginRun(runId, attempt);
         }
-        Optional<String> cuedBy = pendingCancel(parts, runId, inputTags.getOrDefault(TASK_TAG, ""));
+        Optional<String> cuedBy = pendingCancel(parts, runId, inputTags.getOrDefault(TASK_TAG, ""),
+                inputTags.getOrDefault(FleetAgent.CALLER_PEER_TAG, ""));
         if (cuedBy.isPresent()) {
             // cancelled while no replica ran it (between replicas, or before it started)
             return canceled(parts, id, replyTags, cuedBy.get());
         }
         ATTEMPT.set(attempt);
-        active.put(runId, new Active(Thread.currentThread(), inputTags.getOrDefault(TASK_TAG, ""), serving.name()));
+        active.put(runId, new Active(Thread.currentThread(), inputTags.getOrDefault(TASK_TAG, ""), serving.name(),
+                inputTags.getOrDefault(FleetAgent.CALLER_PEER_TAG, "")));
         try {
             AgentRunResult<O> result = served.result((I) entry, id);
             attempts.remove(runId);
@@ -343,7 +353,7 @@ public final class FleetAgentServer {
                 Thread.interrupted(); // the cancel's interrupt is spent
                 return canceled(parts, id, replyTags, by);
             }
-            int failures = attempts.merge(runId, 1, Integer::sum);
+            int failures = attempts.add(runId);
             if (failures >= serving.maxAttempts()) {
                 attempts.remove(runId);
                 if (store != null) {
@@ -397,8 +407,17 @@ public final class FleetAgentServer {
         try {
             while (bound.isRunning()) {
                 Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume>> taken;
+                Map<ai.badmonkey.agentspaces.api.entry.EntryId, AgentId> writers = new java.util.HashMap<>();
                 try {
-                    taken = parts.space().take(resumes, lease, java.time.Duration.ofSeconds(1));
+                    // Wait without taking, note who wrote each answer (a taken entry no longer shows its writer),
+                    // then take: an answer is checked against its run's caller (SAA-Q-SEC).
+                    if (parts.space().read(resumes, java.time.Duration.ofSeconds(1)).isEmpty() || !bound.isRunning()) {
+                        continue;
+                    }
+                    for (Space.Entry<AgentResume> e : parts.space().readAllEntries(resumes, 64)) {
+                        writers.put(e.entryId(), e.issuer());
+                    }
+                    taken = parts.space().take(resumes, lease, java.time.Duration.ZERO);
                 } catch (RuntimeException e) {
                     if (!bound.isRunning()) {
                         return;
@@ -407,15 +426,18 @@ public final class FleetAgentServer {
                     continue;
                 }
                 if (taken.isPresent()) {
-                    if (!bound.isRunning()) {
-                        // taken while the serving stopped: offer the answer again at once, for another replica
-                        parts.space().complete(taken.get(), taken.get().entry(),
-                                ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofMinutes(10)),
-                                taken.get().tags() == null ? Map.of() : taken.get().tags());
-                        return;
+                    AgentId writer = writers.get(taken.get().entryId());
+                    if (!bound.isRunning() || writer == null) {
+                        // taken while the serving stopped, or arrived unseen between the read and the take: let the
+                        // take lapse, so the answer comes back with its own writer (writing it again would make this
+                        // replica its writer)
+                        if (!bound.isRunning()) {
+                            return;
+                        }
+                        continue;
                     }
                     try {
-                        resume(parts, taken.get());
+                        resume(parts, taken.get(), writer);
                     } catch (RuntimeException e) {
                         // one answer's trouble must not stop this replica taking answers: its take lapses
                         LOG.log(System.Logger.Level.WARNING, parts.serving().name() + ": an answer could not be"
@@ -429,7 +451,8 @@ public final class FleetAgentServer {
     }
 
     @SuppressWarnings("unchecked")
-    private <I, O> void resume(Serving<I, O> parts, ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume> taken) {
+    private <I, O> void resume(Serving<I, O> parts, ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume> taken,
+                               AgentId writer) {
         AgentServing serving = parts.serving();
         SpaceCheckpointStore store = parts.store();
         AgentResume resume = taken.entry();
@@ -489,6 +512,15 @@ public final class FleetAgentServer {
             return;
         }
         Runnable putBack = () -> giveBack(interrupts, claim.get(), runId, serving);
+        String callerPeer = interrupt.get().replyTags().getOrDefault(FleetAgent.CALLER_PEER_TAG, "");
+        if (!mayAct(parts, writer, callerPeer)) {
+            // an answer from neither the run's caller nor a replica of the serving
+            refusedAnswers.incrementAndGet();
+            putBack.run();
+            complete(parts, taken, failed(serving, runId, withoutTask(resumeTags), "an answer from " + writer
+                    + ", which neither called this run nor serves it; the run keeps waiting"));
+            return;
+        }
         String sessionId = interrupt.get().sessionId().isEmpty() ? runId : interrupt.get().sessionId();
         RunIdentification id = new RunIdentification(sessionId, runId);
         String failure = taken.tags() == null ? null : taken.tags().get(InterruptBridge.FAILURE_TAG);
@@ -500,6 +532,15 @@ public final class FleetAgentServer {
             putBack.run();
             complete(parts, taken, failed(serving, runId, withoutTask(tags), "only the desk "
                     + interrupt.get().desk() + " answers this run; the run keeps waiting for its decision"));
+            return;
+        }
+        if (!resume.decisionRef().isEmpty() && !resume.decisionRef().equals(interrupt.get().questionId())) {
+            // an answer to another of this run's questions (an earlier one, answered late): the run asks this one
+            refusedAnswers.incrementAndGet();
+            putBack.run();
+            complete(parts, taken, failed(serving, runId, withoutTask(tags), "a stale answer: it answers question "
+                    + resume.decisionRef() + ", and the run now asks " + interrupt.get().questionId()
+                    + "; the run keeps waiting"));
             return;
         }
         if (failure != null) {
@@ -527,7 +568,8 @@ public final class FleetAgentServer {
             putBack.run();
             return; // the take lapses and another replica takes the answer
         }
-        Optional<String> cuedBy = pendingCancel(parts, runId, tags.getOrDefault(TASK_TAG, ""));
+        Optional<String> cuedBy = pendingCancel(parts, runId, tags.getOrDefault(TASK_TAG, ""),
+                tags.getOrDefault(FleetAgent.CALLER_PEER_TAG, ""));
         if (cuedBy.isPresent()) {
             completeQuietly(interrupts, claim.get());
             parts.bridge().cancelAsk(interrupt.get());
@@ -543,7 +585,8 @@ public final class FleetAgentServer {
                 serving.space().isEmpty() ? group.spaceNames().iterator().next() : serving.space()));
         runs.incrementAndGet();
         answered.incrementAndGet();
-        active.put(runId, new Active(Thread.currentThread(), tags.getOrDefault(TASK_TAG, ""), serving.name()));
+        active.put(runId, new Active(Thread.currentThread(), tags.getOrDefault(TASK_TAG, ""), serving.name(),
+                tags.getOrDefault(FleetAgent.CALLER_PEER_TAG, "")));
         Thread keeper = keepClaimed(claim.get(), serving.lease());
         LOG.log(System.Logger.Level.INFO, runId + ": resuming with an answer"
                 + (resume.decisionRef().isEmpty() ? "" : " from desk ask " + resume.decisionRef()));
@@ -574,7 +617,7 @@ public final class FleetAgentServer {
             // Retry only while the run still waits at its question: once a step past it has been saved, the
             // answer cannot resume it again, and a run that keeps failing ends after max-attempts.
             boolean stillAsking = isInterrupted(store.latest(runId));
-            int failures = resumeFailures.merge(runId, 1, Integer::sum);
+            int failures = resumeFailures.add(runId);
             if (!stillAsking || failures >= serving.maxAttempts()) {
                 resumeFailures.remove(runId);
                 completeQuietly(interrupts, claim.get());
@@ -643,7 +686,7 @@ public final class FleetAgentServer {
         }
         AgentInterrupted again = new AgentInterrupted(interrupt.runId(), interrupt.agent(), interrupt.question(),
                 interrupt.answerType(), interrupt.payloadJson(), interrupt.desk().isEmpty() ? "caller"
-                        : parts.serving().answerFrom(), interrupt.desk());
+                        : parts.serving().answerFrom(), interrupt.desk(), interrupt.questionId());
         parts.space().write(again, InterruptBridge.resultLease(), tags);
     }
 
@@ -652,6 +695,35 @@ public final class FleetAgentServer {
         Map<String, String> without = new LinkedHashMap<>(tags);
         without.remove(TASK_TAG);
         return without;
+    }
+
+    /**
+     * Failure counts per run on this replica. A run that failed here and then finished on another replica never comes
+     * back to clear its count, so a count idle for longer than a checkpoint lives is forgotten.
+     */
+    private static final class Failures {
+        private record Count(int failures, long atNanos) {
+        }
+
+        private final Map<String, Count> counts = new ConcurrentHashMap<>();
+        private final java.util.function.Supplier<java.time.Duration> forgetAfter;
+
+        Failures(java.util.function.Supplier<java.time.Duration> forgetAfter) {
+            this.forgetAfter = forgetAfter;
+        }
+
+        /** Counts one more failure of a run and returns its count. */
+        int add(String runId) {
+            long now = System.nanoTime();
+            long forget = forgetAfter.get().toNanos();
+            counts.values().removeIf(c -> now - c.atNanos() > forget); // failures are rare: a sweep per failure
+            return counts.merge(runId, new Count(1, now), (old, one) -> new Count(old.failures() + 1, now))
+                    .failures();
+        }
+
+        void remove(String runId) {
+            counts.remove(runId);
+        }
     }
 
     /** How long an answer waits for its run's interrupt and checkpoint: the load timeout, within half the lease. */
@@ -714,13 +786,14 @@ public final class FleetAgentServer {
                     if (event.kind() == ai.badmonkey.agentspaces.api.space.SpaceEvent.Kind.WRITTEN) {
                         AgentCancel cue = event.entry();
                         if (cue.agent().isEmpty() || cue.agent().equals(parts.serving().name())) {
-                            Thread.ofVirtual().start(() -> cancel(parts, cue));
+                            AgentId writer = event.issuer();
+                            Thread.ofVirtual().start(() -> cancel(parts, cue, writer));
                         }
                     }
                 }, ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofDays(365)));
     }
 
-    private void cancel(Serving<?, ?> parts, AgentCancel cue) {
+    private void cancel(Serving<?, ?> parts, AgentCancel cue, AgentId writer) {
         // A run this replica is executing: interrupt it; the run answers AgentCanceled.
         for (Map.Entry<String, Active> run : active.entrySet()) {
             Active a = run.getValue();
@@ -728,6 +801,12 @@ public final class FleetAgentServer {
                 continue;
             }
             if (run.getKey().equals(cue.runId()) || (!cue.taskId().isEmpty() && cue.taskId().equals(a.taskId()))) {
+                if (!mayAct(parts, writer, a.callerPeer())) {
+                    refusedCancels.incrementAndGet();
+                    LOG.log(System.Logger.Level.WARNING, run.getKey() + ": ignored a cancel from " + writer
+                            + ", which neither called this run nor serves it");
+                    return;
+                }
                 if (takeCue(parts, cue)) {
                     cancelledBy.put(run.getKey(), cue.by());
                     // the take of the cue is slow: interrupt only if the same run still runs on that thread, which
@@ -758,6 +837,18 @@ public final class FleetAgentServer {
                     .stream().map(e -> e.value().runId()).findFirst().orElse("");
         }
         if (runId.isEmpty()) {
+            return;
+        }
+        String waitingRun = runId;
+        List<AgentInterrupt> asking = parts.bridge().trusted(ai.badmonkey.agentspaces.api.space.Template
+                .of(AgentInterrupt.class).where("runId", ai.badmonkey.agentspaces.api.space.Matchers.eq(waitingRun)));
+        if (asking.isEmpty() || !mayAct(parts, writer,
+                asking.get(0).replyTags().getOrDefault(FleetAgent.CALLER_PEER_TAG, ""))) {
+            if (!asking.isEmpty()) {
+                refusedCancels.incrementAndGet();
+                LOG.log(System.Logger.Level.WARNING, runId + ": ignored a cancel from " + writer
+                        + ", which neither called this run nor serves it");
+            }
             return;
         }
         Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentInterrupt>> waiting = interrupts.take(
@@ -797,13 +888,29 @@ public final class FleetAgentServer {
         }
     }
 
+    /**
+     * Whether a cancel or an answer may act on a run: its writer is the peer the run's caller named
+     * ({@link FleetAgent#CALLER_PEER_TAG}) or a replica of the serving; a run whose caller named no peer (a client
+     * that predates the tag) takes them from any member.
+     */
+    private boolean mayAct(Serving<?, ?> parts, AgentId writer, String callerPeer) {
+        if (callerPeer == null || callerPeer.isEmpty()) {
+            return true;
+        }
+        if (writer == null) {
+            return false;
+        }
+        return writer.peer().value().equals(callerPeer) || trustedWriters(parts.serving().name()).test(writer);
+    }
+
     /** A cancel cue written for this run before it started or while it moved between replicas: taken, its author. */
-    private Optional<String> pendingCancel(Serving<?, ?> parts, String runId, String taskId) {
-        for (AgentCancel cue : parts.space().readAll(ai.badmonkey.agentspaces.api.space.Template.of(AgentCancel.class),
-                64)) {
+    private Optional<String> pendingCancel(Serving<?, ?> parts, String runId, String taskId, String callerPeer) {
+        for (Space.Entry<AgentCancel> entry : parts.space().readAllEntries(
+                ai.badmonkey.agentspaces.api.space.Template.of(AgentCancel.class), 64)) {
+            AgentCancel cue = entry.value();
             boolean ours = cue.agent().isEmpty() || cue.agent().equals(parts.serving().name());
             boolean names = cue.runId().equals(runId) || (!taskId.isEmpty() && cue.taskId().equals(taskId));
-            if (ours && names && takeCue(parts, cue)) {
+            if (ours && names && mayAct(parts, entry.issuer(), callerPeer) && takeCue(parts, cue)) {
                 LOG.log(System.Logger.Level.INFO, runId + ": cancelled by " + cue.by() + " before it ran here");
                 return Optional.of(cue.by());
             }

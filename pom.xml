@@ -311,6 +311,7 @@
         <module>examples/springai-fleet</module>
         <module>examples/springai-patterns</module>
         <module>examples/springai-agent-desk</module>
+        <module>examples/springai-agent-polyglot</module>
       </modules>
     </profile>
     <!-- Maven Central publication: source and javadoc jars for every

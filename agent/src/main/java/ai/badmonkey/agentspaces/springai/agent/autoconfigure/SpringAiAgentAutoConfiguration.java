@@ -49,7 +49,11 @@ public class SpringAiAgentAutoConfiguration {
     @ConditionalOnMissingBean
     @ConditionalOnBean(FleetContext.class)
     public FleetAgents fleetAgents(FleetContext fleet, SpringAiAgentProperties properties) {
-        return FleetAgents.over(fleet.group(), fleet.peerId()).timeout(properties.fleetAgent().timeout());
+        // this process's own served agents and actions are part of the fleet a graph calls (include-own)
+        FleetAgents agents = properties.fleetAgent().includeOwn()
+                ? FleetAgents.overIncludingOwn(fleet.group(), fleet.peerId())
+                : FleetAgents.over(fleet.group(), fleet.peerId());
+        return agents.timeout(properties.fleetAgent().timeout());
     }
 
     @Bean
@@ -106,7 +110,8 @@ public class SpringAiAgentAutoConfiguration {
                         () -> group.discovery().find(ai.badmonkey.agentspaces.api.ad.AgentCard.class, card -> true),
                         group::space, ai.badmonkey.agentspaces.api.space.Lease.of(java.time.Duration.ofMinutes(10)),
                         context.getClassLoader() == null ? getClass().getClassLoader() : context.getClassLoader(),
-                        group.clock()).runProtocol(new ai.badmonkey.agentspaces.springai.agent.A2aServedRuns()));
+                        group.clock()).runProtocol(new ai.badmonkey.agentspaces.springai.agent.A2aServedRuns())
+                        .callerPeer(group.identity().peerId().value()));
             };
         }
     }

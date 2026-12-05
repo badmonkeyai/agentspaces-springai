@@ -24,6 +24,10 @@ Node<Disruption, List<Option>> options = AgentNodes.parallel("options",
 - A call writes the input entry and waits for the result that answers it, up to `fleet-agent.timeout` (5 minutes).
 - A worker that crashes needs nothing from you: its entry reappears for another worker.
 - On a timeout or a cancel, an input no worker has claimed is taken back.
+- On a cancel (or when the call loses a `SelectionPolicy` race), a served agent that already claimed the input is asked to stop, and its run ends as cancelled. Other claimed work runs to completion and its result lapses unread.
+- Each call names its peer (`aspace.caller-peer`). A served run takes cancels and answers only from that peer or from its own replicas.
+- Agents and actions this process serves are part of the fleet too (`fleet-agent.include-own`, on by default): a graph can call an Embabel action or another served agent beside it, through the space.
+- Every worker carries a call's `aspace.reply` tag back on its answer (SPEC v0.1.39), so each call takes only its own answer. A worker from before that revision is matched on shared fields, and only when a peer serving the called agent wrote the result. Give each plain-take branch its own space: a plain take claims every entry of its type in its space, so two branches in one space take each other's work.
 - `fleet.agent(..).inSession(id)` makes each call part of one conversation.
 
 ## Serve an agent on every replica
@@ -47,10 +51,11 @@ agentspaces:
 ```
 
 - Each replica takes calls with a lease that it renews while the run makes progress.
-- Each completed step writes a checkpoint into the `checkpoints` space. When a replica dies, the next replica continues after the last completed step.
+- The served agent's card declares one goal, its name, so goal planners (Embabel's, through its fleet bridge) can plan toward it.
+- Each completed step writes a checkpoint into the `checkpoints` space, and the one before it is kept too. When a replica dies, the next replica continues after the last completed step. If that step's checkpoint has not reached it yet, it continues from the one before and runs one step again.
 - A newer build continues an older run when its `version` is within the run's range (`compatible-from`, by default the same major version) and the step it resumes still exists. A build that cannot continue lets the call pass to one that can; after five such lapses the run ends with `AgentFailed`.
 - Outside the `dev-local` profile, checkpoints need the group's content key (or `checkpoint.allow-plaintext=true`).
-- With session memory on (`agentspaces.springai.memory.enabled`), a call tagged with a session gets the whole conversation on whichever replica takes it.
+- With session memory on (`agentspaces.springai.memory.enabled`), a call tagged with a session gets the whole conversation on whichever replica takes it, parts and all (reasoning with its signature, tool results with their error flag and media), whichever Spring framework wrote them. Add `org.springframework.experimental.ai:spring-ai-agent-session` to the application: it is optional in this module, and without it served agents run without the session.
 
 Without Boot, `new FleetAgentServer(group).serve(agent, AgentServing.of("disruption-desk", In.class, Out.class))` does the same.
 
@@ -67,6 +72,7 @@ A step made with `AgentNodes.interrupt` stops the run until someone answers. The
 - A desk's approval resumes with the proposed value, or the desk's corrected value.
 - A yes-or-no interrupt resumes with `true`, or with `false` under `interrupt.on-reject=resume`. Any other rejection ends the run with `AgentFailed`.
 - An answer must match the interrupt's resume type field for field; a wrong answer is refused and the run keeps waiting.
+- Each question has an id (`AgentInterrupted.questionId`). An answer that names another question, such as a late answer to an earlier one, is refused. Fleet agents and the A2A gateway name it for you.
 - Ask after the first step. A checkpoint is saved when a step completes, so a question in a run's very first step has nothing to resume from, and the run ends with `AgentFailed` saying so.
 - A waiting run is kept as long as the desk's question (`interrupt.within`, capped by the desk), or `checkpoint.interrupted-lease` (7 days) without a desk.
 
@@ -106,6 +112,7 @@ All keys sit under `agentspaces.springai.agent`.
 |---|---|---|
 | `enabled` | `true` | Turns the module off. |
 | `fleet-agent.timeout` | `5m` | How long a fleet call waits. |
+| `fleet-agent.include-own` | `true` | Whether calls reach agents and actions this process serves. |
 | `serve[].name`, `.bean`, `.input`, `.output`, `.space`, `.lease`, `.concurrency`, `.session`, `.max-attempts` | none; `1m`, `1`, `entry`, `3` | One served agent. |
 | `serve[].version`, `.compatible-from`, `.checkpoint` | `0.0.0`, same major, `true` | Which checkpoints this build continues. |
 | `serve[].interrupt.desk`, `.on-reject`, `.within`, `.answer-from` | none, `fail`, the desk's, by desk | Who answers an interrupt. |
@@ -114,7 +121,7 @@ All keys sit under `agentspaces.springai.agent`.
 
 With a Micrometer `MeterRegistry`, the server's counters are meters under `agentspaces.agent.*`: runs, resumes, lapses, failed answers, and checkpoint writes and bytes.
 
-## The example
+## The examples
 
 `examples/springai-agent-desk` runs the disruption desk offline on a scripted model:
 
@@ -125,3 +132,5 @@ With a Micrometer `MeterRegistry`, the server's counters are meters under `agent
 - the Python peer calling the desk.
 
 Run it with `mvn -q -Pexamples -pl examples/springai-agent-desk test` (the test needs the Python client at `$PYTHON`), or `exec:java` for the Java-only demo.
+
+`examples/springai-agent-polyglot` puts every client at one desk: the desk and an Embabel agent in one Java process, and Python, Ruby, TypeScript and Rust peers that each serve a branch and each call the desk.

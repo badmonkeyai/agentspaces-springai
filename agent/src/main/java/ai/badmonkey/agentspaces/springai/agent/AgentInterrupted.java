@@ -27,7 +27,18 @@ package ai.badmonkey.agentspaces.springai.agent;
  * @param payloadJson the payload as JSON, which a caller can return unchanged or corrected
  * @param answerFrom  who answers: {@code desk} when a desk was asked, else {@code caller}
  * @param desk        the desk card asked, or empty
+ * @param questionId  the question's id, which an answer names in {@link AgentResume#decisionRef()}, or empty
  */
 public record AgentInterrupted(String runId, String agent, String question, String answerType, String payloadJson,
-                               String answerFrom, String desk) {
+                               String answerFrom, String desk, String questionId) {
+
+    public AgentInterrupted {
+        questionId = questionId == null ? "" : questionId;
+    }
+
+    /** The phase 6 shape, with no question id. */
+    public AgentInterrupted(String runId, String agent, String question, String answerType, String payloadJson,
+                            String answerFrom, String desk) {
+        this(runId, agent, question, answerType, payloadJson, answerFrom, desk, "");
+    }
 }

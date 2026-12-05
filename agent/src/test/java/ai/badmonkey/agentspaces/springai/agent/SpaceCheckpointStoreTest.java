@@ -79,7 +79,7 @@ class SpaceCheckpointStoreTest {
     }
 
     @Test
-    void aLaterSaveSupersedesTheEarlierSoOneCheckpointIsLeft() throws Exception {
+    void aLaterSaveSupersedesAllButThePreviousSoTwoCheckpointsAreLeft() throws Exception {
         SpaceCheckpointStore store = store(true, 1 << 20);
         RunIdentification run = new RunIdentification("s", "desk:e-2");
         store.save(run, after("triage", 1));
@@ -87,11 +87,12 @@ class SpaceCheckpointStoreTest {
         store.save(run, after("approve", 3));
         assertThat(store.latest(run.runId()).orElseThrow().seq()).isEqualTo(3);
         long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        while (space.readAll(Template.of(AgentCheckpoint.class), 10).size() > 1 && System.nanoTime() < deadline) {
+        while (space.readAll(Template.of(AgentCheckpoint.class), 10).size() > 2 && System.nanoTime() < deadline) {
             Thread.sleep(20);
         }
-        assertThat(space.readAll(Template.of(AgentCheckpoint.class), 10)).singleElement()
-                .satisfies(c -> assertThat(c.resumePath()).endsWith("/approve"));
+        // the newest and the one before it, for a replica the newest has not reached (SAA-Q-REL-02)
+        assertThat(space.readAll(Template.of(AgentCheckpoint.class), 10)).extracting(AgentCheckpoint::resumePath)
+                .hasSize(2).anyMatch(p -> p.endsWith("/approve")).anyMatch(p -> p.endsWith("/options"));
         assertThat(store.writes).hasValue(3);
     }
 

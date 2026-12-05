@@ -26,7 +26,8 @@ import java.util.Objects;
  * @param runId       the run to continue
  * @param agent       the serving's name
  * @param valueJson   the answer as JSON
- * @param decisionRef the desk ask's invocation id when a desk answered, else empty
+ * @param decisionRef the question answered ({@link AgentInterrupt#questionId()}): the desk ask's invocation id when a
+ *                    desk answered; empty from a client that does not name it, which answers whatever is asked
  */
 public record AgentResume(String runId, String agent, String valueJson, String decisionRef) {
 

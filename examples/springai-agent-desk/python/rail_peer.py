@@ -27,8 +27,9 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 
-ROOT = pathlib.Path(os.environ.get("AGENTSPACES_PYTHON",
-                                   pathlib.Path(__file__).resolve().parents[4] / "agentspaces-python"))
+# The Python client: $AGENTSPACES_PYTHON (the container sets it), else the workspace copy beside this repository.
+ROOT = pathlib.Path(os.environ.get("AGENTSPACES_PYTHON")
+                    or pathlib.Path(__file__).resolve().parents[4] / "agentspaces-python")
 sys.path.insert(0, str(ROOT))
 
 from agentspaces.agents import Binder, agent, space_take  # noqa: E402
@@ -106,7 +107,15 @@ def call_desk(peer: Peer, traveler: str, text: str) -> None:
 def main() -> int:
     host, port, founding = sys.argv[1:4]
     peer = Peer(Identity.generate(), group_id_from_founding(founding.encode("utf-8")))
-    peer.connect(host, int(port))
+    deadline = time.monotonic() + 60
+    while True:  # the seed may still be starting (a container started first, say)
+        try:
+            peer.connect(host, int(port))
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(1.0)
     time.sleep(1.0)
     peer.pull_ads()
     bound = Binder(peer, agent_name="rail").bind(Rail())
