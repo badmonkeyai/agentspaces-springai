@@ -149,7 +149,10 @@ public class FleetChatModel implements ChatModel {
                 space.write(request, Lease.of(timeout.plusSeconds(30)));
                 ModelResponse response = await(answer, template, Instant.now().plus(timeout))
                         .orElseThrow(() -> new FleetModelException("no trusted model server answered request "
-                                + request.requestId() + " (model '" + request.model() + "') within " + timeout));
+                                + request.requestId() + " (model '" + request.model() + "') within " + timeout
+                                + ". A model server serves only the names in agentspaces.springai.model-server"
+                                + ".models; a framework that asks under its own model name (an Embabel LLM, say)"
+                                + " must use one of them"));
                 retire(template);
                 if (response.error() != null) {
                     throw new FleetModelException("model server " + response.servedBy() + " failed: "

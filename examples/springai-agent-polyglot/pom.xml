@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Bad Monkey, Inc.
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>ai.badmonkey.agentspaces</groupId>
+    <artifactId>agentspaces-springai-parent</artifactId>
+    <version>0.8.0-SNAPSHOT</version>
+    <relativePath>../../pom.xml</relativePath>
+  </parent>
+
+  <artifactId>example-springai-agent-polyglot</artifactId>
+  <name>AgentSpaces Spring AI :: Example :: Spring AI Agent Polyglot Desk</name>
+  <description>
+    The disruption desk with every client in one group: a Spring AI Agent desk and an Embabel agent in one Java
+    process, and Python, Ruby, TypeScript and Rust peers that each serve a branch of the desk's graph and call it.
+  </description>
+
+  <properties>
+    <embabel-agent.version>1.5.2</embabel-agent.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>example-springai-agent-desk</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <!-- Embabel in the same process as Spring AI Agent: the bridge serves its map-of-1 actions on the fleet and
+         deploys the fleet's actions as an Embabel agent. -->
+    <dependency>
+      <groupId>com.embabel.agent</groupId>
+      <artifactId>embabel-agent-starter</artifactId>
+      <version>${embabel-agent.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>embabel-agentspaces</artifactId>
+      <version>${agentspaces.version}</version>
+    </dependency>
+    <!-- Session memory for served agents: optional in the agent module, so an application that wants a served
+         agent to continue a conversation from the session log adds it. -->
+    <dependency>
+      <groupId>org.springframework.experimental.ai</groupId>
+      <artifactId>spring-ai-agent-session</artifactId>
+    </dependency>
+    <!-- MessagePartsAcrossFrameworksTest: a LangChain4j peer in the same conversation. -->
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-langchain4j</artifactId>
+      <version>${agentspaces.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- MessagePartsAcrossFrameworksTest: Groovy's framework-free model service and session log (models.Models,
+         models.Sessions) in the same conversation. agentspaces-groovy is built on Groovy 6; Spring Boot's
+         dependency management would pick its own Groovy, so the version is named here. -->
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-groovy</artifactId>
+      <version>${agentspaces.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.groovy</groupId>
+      <artifactId>groovy</artifactId>
+      <version>6.0.0</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>

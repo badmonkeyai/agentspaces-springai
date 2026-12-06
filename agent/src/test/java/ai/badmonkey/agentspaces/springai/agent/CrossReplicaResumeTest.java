@@ -204,8 +204,12 @@ public class CrossReplicaResumeTest {
         // The previous checkpoint is kept beside the newest.
         assertThat(a.checkpoints().readAll(all, 10)).extracting(AgentCheckpoint::seq).contains(1L, 2L);
 
-        // The spoiler: the newest copy is late, so the next replica does not have it.
+        // The spoiler: the newest copy is late, so the next replica does not have it, nor the head written with it
+        // (a small checkpoint and its head travel together; a late bulk body alone is SAA-Q-REL-03's case).
         assertThat(a.checkpoints().take(all.where("seq", ai.badmonkey.agentspaces.api.space.Matchers.eq(2L)),
+                ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofMinutes(5)), Duration.ofSeconds(5))).isPresent();
+        assertThat(a.checkpoints().take(Template.of(AgentCheckpointHead.class)
+                        .where("seq", ai.badmonkey.agentspaces.api.space.Matchers.eq(2L)),
                 ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofMinutes(5)), Duration.ofSeconds(5))).isPresent();
         fleet.closeLater(new FleetAgentServer(b.group()).serve(threeSteps("B", false, enrichRuns),
                 serving("1.0.0", null)));

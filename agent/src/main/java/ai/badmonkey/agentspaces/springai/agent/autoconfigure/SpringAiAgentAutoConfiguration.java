@@ -65,9 +65,19 @@ public class SpringAiAgentAutoConfiguration {
         FleetAgentServer server = new FleetAgentServer(fleet.group()).checkpoints(new CheckpointSettings(c.space(),
                 c.lease(), c.interruptedLease(), c.maxBytes().toBytes(), c.incompatibleAttempts(), c.loadTimeout()));
         // Session memory (agentspaces.springai.memory.enabled) reaches served agents with session=entry (SAA-M-04).
-        if (org.springframework.util.ClassUtils.isPresent("org.springframework.ai.agent.session.SessionFeature",
-                getClass().getClassLoader())) {
+        boolean feature = org.springframework.util.ClassUtils.isPresent(
+                "org.springframework.ai.agent.session.SessionFeature", getClass().getClassLoader());
+        long services = sessions.stream().count();
+        if (feature && services == 1) {
             sessions.ifUnique(server::sessions);
+        } else if (services > 0) {
+            // Say why served agents will run without the session log, rather than leave it to be discovered.
+            System.getLogger(SpringAiAgentAutoConfiguration.class.getName()).log(System.Logger.Level.WARNING,
+                    feature ? "served agents run without session memory: " + services + " SessionService beans,"
+                            + " and none is chosen; leave one"
+                            : "served agents run without session memory: session memory is on, and"
+                            + " org.springframework.experimental.ai:spring-ai-agent-session is not on the classpath;"
+                            + " add it");
         }
         return server;
     }

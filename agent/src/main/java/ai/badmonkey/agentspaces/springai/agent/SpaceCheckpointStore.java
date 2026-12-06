@@ -49,6 +49,10 @@ import java.util.function.Predicate;
  *   <li><b>Two live checkpoints per run.</b> A save writes the next {@code seq} and keeps the previous one; older
  *   entries are taken in the background (or lapse with their lease). A read takes the highest {@code seq}, so a
  *   replica the newest copy has not reached yet resumes from the one before and re-runs one step (SAA-Q-REL-02).</li>
+ *   <li><b>A head per run.</b> Each save also writes an inline {@link AgentCheckpointHead} naming the newest
+ *   {@code seq}. A body the space escalated to the content swarm or the block exchange is invisible until it
+ *   arrives; {@link #load} waits for the one the head names, and the served agent lets the take lapse when it does not
+ *   come (SAA-Q-REL-03).</li>
  *   <li><b>Trusted writers only.</b> A read ignores, and counts, a checkpoint written by an agent the trust rule
  *   refuses: this replica, or a member whose card serves the same name (SAA-K-07).</li>
  *   <li><b>Bounded.</b> A body over {@code maxBytes} fails the save naming the cap (SAA-Q-SEC-05). A space configured
@@ -82,6 +86,8 @@ public final class SpaceCheckpointStore implements CheckpointStore {
     final AtomicLong writes = new AtomicLong();
     final AtomicLong bytes = new AtomicLong();
     final AtomicLong untrusted = new AtomicLong();
+    /** Loads that waited out the load wait for a checkpoint whose body did not arrive (SAA-Q-REL-03). */
+    final AtomicLong unavailable = new AtomicLong();
 
     /**
      * A store for one serving.
@@ -133,18 +139,26 @@ public final class SpaceCheckpointStore implements CheckpointStore {
             throw new IllegalStateException("checkpoint of run " + run + " is " + body.length + " bytes, over"
                     + " agentspaces.springai.agent.checkpoint.max-bytes (" + maxBytes + ")");
         }
-        long seq = seqs.computeIfAbsent(run, r -> new AtomicLong(latest(r).map(AgentCheckpoint::seq).orElse(0L)))
-                .incrementAndGet();
+        // past every checkpoint this run has written, readable or not: a head names one whose body has not arrived
+        long seq = seqs.computeIfAbsent(run, r -> new AtomicLong(Math.max(
+                latest(r).map(AgentCheckpoint::seq).orElse(0L), expected(r)))).incrementAndGet();
         String path = pathOf(snapshot);
         AgentCheckpoint checkpoint = new AgentCheckpoint(run, agent, seq, attempts.getOrDefault(run, 1), fingerprint,
                 agentVersion, path, schemaOf.apply(path), format, AgentCheckpoint.ACTIVE, body,
                 System.currentTimeMillis());
         space.write(checkpoint, Lease.of(lease), Map.of(RUN_TAG, run));
+        // the head travels inline whatever the body's size, so a replica the body has not reached still learns of it
+        // and waits for it rather than re-running the steps it covers (SAA-Q-REL-03)
+        space.write(new AgentCheckpointHead(run, agent, seq, checkpoint.writtenMillis()), Lease.of(lease),
+                Map.of(RUN_TAG, run));
         writes.incrementAndGet();
         bytes.addAndGet(body.length);
         // keep the previous checkpoint too: a replica that has not yet received this one resumes from the one
         // before, re-running one step rather than the whole run (SAA-Q-REL-02)
-        Thread.ofVirtual().name("checkpoint-supersede-" + run).start(() -> takeAll(run, seq - 1));
+        Thread.ofVirtual().name("checkpoint-supersede-" + run).start(() -> {
+            takeAll(run, seq - 1);
+            takeHeads(run, seq);
+        });
     }
 
     @Override
@@ -158,6 +172,7 @@ public final class SpaceCheckpointStore implements CheckpointStore {
         seqs.remove(run);
         attempts.remove(run);
         takeAll(run, Long.MAX_VALUE);
+        takeHeads(run, Long.MAX_VALUE);
         takeLapses(run);
     }
 
@@ -181,6 +196,70 @@ public final class SpaceCheckpointStore implements CheckpointStore {
             }
         }
         return believed.stream().max(Comparator.comparingLong(AgentCheckpoint::seq));
+    }
+
+    /**
+     * The sequence number of the newest checkpoint the run's heads name, from trusted writers; 0 when none does.
+     *
+     * @param runId the run id
+     * @return the newest head's {@code seq}
+     */
+    public long expected(String runId) {
+        return space.readAllEntries(Template.of(AgentCheckpointHead.class).whereTag(RUN_TAG, Matchers.eq(runId)), 1_000)
+                .stream().filter(e -> trusted.test(e.issuer())).mapToLong(e -> e.value().seq()).max().orElse(0L);
+    }
+
+    /**
+     * The run's newest checkpoint, waiting up to {@code wait} for the one its head names (SAA-Q-REL-03). Each read asks
+     * the space for the missing body again, so the content swarm or the block exchange fetches it from any holder
+     * with its own backoff; between reads this waits 50 ms doubling to 1 s, with jitter.
+     *
+     * @param runId the run id
+     * @param wait  the longest wait for the newest checkpoint's body
+     * @return the newest checkpoint, or empty when the run has none
+     * @throws CheckpointUnavailableException when the head names a checkpoint that did not become readable in time
+     */
+    public Optional<AgentCheckpoint> load(String runId, Duration wait) {
+        long deadline = System.nanoTime() + wait.toNanos();
+        long pause = 50;
+        while (true) {
+            Optional<AgentCheckpoint> latest = latest(runId);
+            long readable = latest.map(AgentCheckpoint::seq).orElse(0L);
+            long expected = expected(runId);
+            if (readable >= expected) {
+                return latest;
+            }
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                unavailable.incrementAndGet();
+                throw new CheckpointUnavailableException(runId, expected, readable, wait);
+            }
+            long sleep = Math.min(pause + java.util.concurrent.ThreadLocalRandom.current().nextLong(pause / 2 + 1),
+                    Duration.ofNanos(left).toMillis() + 1);
+            try {
+                Thread.sleep(sleep);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CheckpointUnavailableException(runId, expected, readable, wait);
+            }
+            pause = Math.min(pause * 2, 1_000);
+        }
+    }
+
+    /**
+     * Gives up waiting for a run's newest checkpoint after the configured lapses (SAA-Q-REL-03): the heads above the
+     * newest readable checkpoint are taken, and the next save numbers past every checkpoint the run has written, so
+     * a body that arrives later is never mistaken for a newer state.
+     *
+     * @param runId the run id
+     * @return the newest readable checkpoint, to resume from, or empty to restart from the input
+     */
+    public Optional<AgentCheckpoint> giveUp(String runId) {
+        long expected = expected(runId);
+        Optional<AgentCheckpoint> latest = latest(runId);
+        seqs.compute(runId, (r, n) -> new AtomicLong(Math.max(expected, n == null ? 0 : n.get())));
+        takeHeads(runId, Long.MAX_VALUE);
+        return latest;
     }
 
     /**
@@ -253,6 +332,20 @@ public final class SpaceCheckpointStore implements CheckpointStore {
             }
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.DEBUG, "superseded checkpoints of " + run + " left to lapse", e);
+        }
+    }
+
+    /** Takes the run's heads below {@code belowSeq}. */
+    private void takeHeads(String run, long belowSeq) {
+        try {
+            Template<AgentCheckpointHead> old = Template.of(AgentCheckpointHead.class)
+                    .whereTag(RUN_TAG, Matchers.eq(run)).where("seq", Matchers.lt(belowSeq));
+            Optional<TakenEntry<AgentCheckpointHead>> taken;
+            while ((taken = space.take(old, Lease.of(Duration.ofSeconds(30)), Duration.ofMillis(10))).isPresent()) {
+                space.complete(taken.get());
+            }
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.DEBUG, "superseded heads of " + run + " left to lapse", e);
         }
     }
 

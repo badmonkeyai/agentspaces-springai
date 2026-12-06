@@ -127,4 +127,64 @@ class SpaceCheckpointStoreTest {
         assertThat(store.latest(run.runId())).isEmpty();
         assertThat(store.lapses("desk:other")).isEqualTo(1);
     }
+
+    /** What a replica sees while checkpoint {@code seq}'s body is in transit: its head, and the checkpoint before. */
+    private void inTransit(String runId, long seq) {
+        space.write(new AgentCheckpointHead(runId, "desk", seq, System.currentTimeMillis()),
+                ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofHours(1)),
+                Map.of(SpaceCheckpointStore.RUN_TAG, runId));
+    }
+
+    @Test
+    void aLoadWaitsForTheCheckpointItsHeadNamesAndTakesItWhenItArrives() throws Exception {
+        // SAA-Q-REL-03: a body escalated to the swarm is invisible until it arrives; the head says it exists
+        SpaceCheckpointStore writer = store(true, 1 << 20);
+        RunIdentification run = new RunIdentification("s", "desk:e-head");
+        writer.save(run, after("triage", 1));
+        inTransit(run.runId(), 2);
+        SpaceCheckpointStore reader = store(true, 1 << 20);
+        java.util.concurrent.CompletableFuture<java.util.Optional<AgentCheckpoint>> loaded =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> reader.load(run.runId(), Duration.ofSeconds(10)));
+        Thread.sleep(300);
+        assertThat(loaded).as("still waiting for seq 2, not resuming from seq 1").isNotDone();
+        writer.save(run, after("options", 2)); // the body arrives
+        assertThat(loaded.get(10, java.util.concurrent.TimeUnit.SECONDS)).hasValueSatisfying(c -> {
+            assertThat(c.seq()).isEqualTo(2);
+            assertThat(c.resumePath()).isEqualTo("run/desk/options");
+        });
+    }
+
+    @Test
+    void aLoadWhoseBodyNeverArrivesFailsNamingItAndGivingUpNumbersPastIt() {
+        SpaceCheckpointStore store = store(true, 1 << 20);
+        RunIdentification run = new RunIdentification("s", "desk:e-lost");
+        store.save(run, after("triage", 1));
+        inTransit(run.runId(), 3);
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> store.load(run.runId(), Duration.ofMillis(400)))
+                .isInstanceOfSatisfying(CheckpointUnavailableException.class, e -> {
+                    assertThat(e.expected()).isEqualTo(3);
+                    assertThat(e.readable()).isEqualTo(1);
+                    assertThat(e).hasMessageContaining("desk:e-lost").hasMessageContaining("seq 3");
+                });
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isGreaterThanOrEqualTo(Duration.ofMillis(400));
+        assertThat(store.unavailable.get()).isEqualTo(1);
+
+        assertThat(store.giveUp(run.runId())).as("resume from the newest readable").hasValueSatisfying(c ->
+                assertThat(c.seq()).isEqualTo(1));
+        assertThat(store.expected(run.runId())).as("the heads are gone").isZero();
+        store.save(run, after("options", 2));
+        assertThat(store.latest(run.runId()).orElseThrow().seq())
+                .as("numbered past the lost seq 3, so a late body is never taken for a newer state").isEqualTo(4);
+    }
+
+    @Test
+    void aRunWithoutHeadsLoadsAtOnce() {
+        SpaceCheckpointStore store = store(true, 1 << 20);
+        assertThat(store.load("desk:none", Duration.ofSeconds(5))).isEmpty();
+        RunIdentification run = new RunIdentification("s", "desk:e-now");
+        store.save(run, after("triage", 1));
+        assertThat(store.expected(run.runId())).isEqualTo(1);
+        assertThat(store.load(run.runId(), Duration.ofSeconds(5))).hasValueSatisfying(c -> assertThat(c.seq()).isEqualTo(1));
+    }
 }

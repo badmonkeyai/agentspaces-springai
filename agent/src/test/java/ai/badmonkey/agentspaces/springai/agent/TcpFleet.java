@@ -46,12 +46,17 @@ final class TcpFleet implements AutoCloseable {
 
     /** One peer. */
     record Peer(PeerIdentity identity, PeerNode node, int port, AgentSpaces spaces, AgentSpaces.GroupContext group,
-                ReplicatedSpace desk, ReplicatedSpace checkpoints) implements AutoCloseable {
+                ReplicatedSpace desk, ReplicatedSpace checkpoints, AutoCloseable content) implements AutoCloseable {
         @Override
         public void close() {
             spaces.close();
             desk.close();
             checkpoints.close();
+            try {
+                content.close();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
             node.close();
         }
     }
@@ -66,6 +71,14 @@ final class TcpFleet implements AutoCloseable {
     }
 
     Peer peer(int seedPort) throws Exception {
+        return peer(seedPort, 0);
+    }
+
+    /**
+     * A peer whose checkpoint space escalates bodies over {@code bulkAbove} bytes to the content swarm (AS-077), as a
+     * deployment with bulk payloads does; 0 keeps every body inline.
+     */
+    Peer peer(int seedPort, long bulkAbove) throws Exception {
         PeerIdentity identity = PeerIdentity.generate();
         PeerNode node = PeerNode.builder(identity).build();
         int port = ai.badmonkey.agentspaces.test.Ports.free();
@@ -84,13 +97,32 @@ final class TcpFleet implements AutoCloseable {
                 identity.peerId());
         ReplicatedSpace desk = ReplicatedSpace.builder(runtime, "desk", identity, "host")
                 .settleWindow(Duration.ofMillis(100)).build();
-        ReplicatedSpace checkpoints = ReplicatedSpace.builder(runtime, "checkpoints", identity, "host")
-                .settleWindow(Duration.ofMillis(100)).build();
+        ReplicatedSpace.Builder checkpointSpace = ReplicatedSpace.builder(runtime, "checkpoints", identity, "host")
+                .settleWindow(Duration.ofMillis(100));
+        AutoCloseable content = () -> { };
+        if (bulkAbove > 0) {
+            ai.badmonkey.agentspaces.peering.blocks.BlockExchange blocks =
+                    new ai.badmonkey.agentspaces.peering.blocks.BlockExchange(runtime, codec);
+            ReplicatedSpace contentSpace = ReplicatedSpace.builder(runtime, "content", identity, "content")
+                    .settleWindow(Duration.ZERO).blocks(blocks).build();
+            ai.badmonkey.agentspaces.content.Content swarm = ai.badmonkey.agentspaces.content.Content.builder(
+                            new ai.badmonkey.agentspaces.capabilities.runtime.CapabilityPipes(runtime, codec), runtime,
+                            contentSpace, identity.peerId())
+                    .codec(codec).store(new ai.badmonkey.agentspaces.content.MemoryPieceStore()).blocks(blocks).build();
+            runtime.onTick(swarm::tick);
+            swarm.start();
+            checkpointSpace.blocks(blocks).bulk(new ai.badmonkey.agentspaces.content.SpacePayloads(swarm), bulkAbove);
+            content = () -> {
+                swarm.close();
+                contentSpace.close();
+            };
+        }
+        ReplicatedSpace checkpoints = checkpointSpace.build();
         AgentSpaces spaces = new AgentSpaces(identity, InstantSource.system());
         AgentSpaces.GroupContext context = spaces.register("desk-group", groupId, runtime, discovery)
                 .space("desk", desk).space("checkpoints", checkpoints);
         node.startTicking(Duration.ofMillis(200));
-        return closeLater(new Peer(identity, node, port, spaces, context, desk, checkpoints));
+        return closeLater(new Peer(identity, node, port, spaces, context, desk, checkpoints, content));
     }
 
     @Override

@@ -82,6 +82,8 @@ public final class FleetAgentServer {
     private final List<Supplier<Feature>> features = new ArrayList<>();
     private final Failures attempts = new Failures(() -> this.checkpoints.lease());
     private final Failures resumeFailures = new Failures(() -> this.checkpoints.lease());
+    /** Loads of a run whose newest checkpoint's body did not arrive (SAA-Q-REL-03), forgotten after a lease. */
+    private final Failures loadFailures = new Failures(() -> this.checkpoints.lease());
     private volatile CheckpointSettings checkpoints = CheckpointSettings.defaults();
     private volatile org.springframework.ai.session.SessionService sessions;
     private final List<SpaceCheckpointStore> stores = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -129,11 +131,13 @@ public final class FleetAgentServer {
      * @param refusedAnswers       answers refused for not decoding to the interrupt's type; the run keeps waiting
      * @param lateCheckpoints      answers left to lapse because the run's checkpoint had not arrived (SAA-Q-REL-04)
      * @param refusedCancels       cancels ignored for a writer that neither called the run nor serves it
+     * @param unavailableCheckpoints loads whose newest checkpoint's body did not arrive within the load wait; each
+     *                             let the take lapse (SAA-Q-REL-03)
      */
     public record Stats(long runs, long resumes, long resumesAcrossBuilds, long lapses, long failedAnswers,
                         long checkpointWrites, long checkpointBytes, long untrustedCheckpoints, long interrupts,
                         long answers, long forgedDecisions, long refusedAnswers, long lateCheckpoints,
-                        long refusedCancels) {
+                        long refusedCancels, long unavailableCheckpoints) {
     }
 
     /** A snapshot of the counters. */
@@ -142,7 +146,8 @@ public final class FleetAgentServer {
                 stores.stream().mapToLong(st -> st.writes.get()).sum(),
                 stores.stream().mapToLong(st -> st.bytes.get()).sum(),
                 stores.stream().mapToLong(st -> st.untrusted.get()).sum(), interrupted.get(), answered.get(),
-                forgedDecisions.get(), refusedAnswers.get(), lateCheckpoints.get(), refusedCancels.get());
+                forgedDecisions.get(), refusedAnswers.get(), lateCheckpoints.get(), refusedCancels.get(),
+                stores.stream().mapToLong(st -> st.unavailable.get()).sum());
     }
 
     /**
@@ -305,7 +310,24 @@ public final class FleetAgentServer {
         int attempt = 1;
         runs.incrementAndGet();
         if (store != null) {
-            Optional<AgentCheckpoint> checkpoint = store.latest(runId);
+            Optional<AgentCheckpoint> checkpoint;
+            try {
+                checkpoint = store.load(runId, loadWait(serving));
+                loadFailures.remove(runId);
+            } catch (CheckpointUnavailableException e) {
+                // SAA-Q-REL-03: the run's newest checkpoint has a head but its body has not arrived from any holder
+                int failures = loadFailures.add(runId);
+                if (failures < serving.maxAttempts()) {
+                    LOG.log(System.Logger.Level.WARNING, e.getMessage() + " (attempt " + failures + " of "
+                            + serving.maxAttempts() + "); the take lapses so this or another replica loads it again");
+                    throw e;
+                }
+                loadFailures.remove(runId);
+                checkpoint = store.giveUp(runId);
+                LOG.log(System.Logger.Level.WARNING, runId + ": checkpoint seq " + e.expected() + " never arrived in "
+                        + failures + " attempts; " + checkpoint.map(c -> "resuming from seq " + c.seq()
+                        + ", the newest readable").orElse("restarting from its input"));
+            }
             if (checkpoint.isPresent()) {
                 Optional<String> refusal = compatibility.refuse(checkpoint.get());
                 if (refusal.isPresent()) {

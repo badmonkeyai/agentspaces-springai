@@ -110,6 +110,13 @@
       <artifactId>agentspaces-test-support</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- BulkCheckpointLossTest (SAA-Q-REL-03): a checkpoint space whose large bodies escalate to the content swarm. -->
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-content</artifactId>
+      <version>${agentspaces.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>io.micrometer</groupId>
       <artifactId>micrometer-observation-test</artifactId>

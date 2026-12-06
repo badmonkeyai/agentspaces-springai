@@ -1,0 +1,70 @@
+# The disruption desk as containers: an approvals desk, two replicas serving the desk, the Python rail peer and a
+# caller that sends three travellers' messages and exits.
+#
+#   ./docker/prepare.sh
+#   docker compose up --build --exit-code-from caller
+#
+# Every peer binds 0.0.0.0 and advertises its service name, so the others dial it across the compose network. To see
+# a replica die mid-run, start without the caller, kill one replica while a run is in its options step, and watch the
+# other continue it: docker compose up -d --build approvals replica-a replica-b rail;
+# docker compose run --rm caller; docker compose kill replica-a.
+
+x-java: &java
+  build:
+    context: .
+    dockerfile: docker/java.Dockerfile
+  environment: &java-env
+    SEED: approvals:7951
+    DESK_CARD_FILE: /shared/desk-card
+  volumes:
+    - shared:/shared
+
+services:
+  approvals:
+    <<: *java
+    command: ["approvals"]
+    environment:
+      PORT: "7951"
+      SEED: ""
+      ADVERTISE: approvals:7951
+      DESK_CARD_FILE: /shared/desk-card
+
+  replica-a:
+    <<: *java
+    command: ["replica"]
+    environment:
+      <<: *java-env
+      PORT: "7953"
+      ADVERTISE: replica-a:7953
+      LEASE: PT20S
+    depends_on: [approvals]
+
+  replica-b:
+    <<: *java
+    command: ["replica"]
+    environment:
+      <<: *java-env
+      PORT: "7954"
+      ADVERTISE: replica-b:7954
+      LEASE: PT20S
+    depends_on: [approvals]
+
+  rail:
+    build:
+      context: .
+      dockerfile: docker/python.Dockerfile
+    command: ["approvals", "7951", "springai-agent-desk-example-v1"]
+    stdin_open: true # the peer reads commands from stdin; an open stdin keeps it serving
+    depends_on: [approvals]
+
+  caller:
+    <<: *java
+    command: ["caller"]
+    environment:
+      <<: *java-env
+      PORT: "7955"
+      ADVERTISE: caller:7955
+    depends_on: [replica-a, replica-b, rail]
+
+volumes:
+  shared:

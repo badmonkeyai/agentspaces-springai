@@ -33,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A served run holds its take while a fleet call inside it waits for the fleet (audit 2026-12-05): with a lease
- * shorter than the remote work (6 s against 14 s), the run is not taken over by another replica, so the remote action runs once.
+ * shorter than the remote work (10 s against 24 s), the run is not taken over by another replica, so the remote action runs once.
  */
 class FleetCallLeaseTest {
 
@@ -51,7 +51,7 @@ class FleetCallLeaseTest {
                             .outputType(Option.class).action(d -> {
                                 runs.incrementAndGet();
                                 try {
-                                    Thread.sleep(14_000); // the remote work outlasts two of the caller's leases
+                                    Thread.sleep(24_000); // the remote work outlasts two of the caller's leases
                                 } catch (InterruptedException e) {
                                     Thread.currentThread().interrupt();
                                 }
@@ -89,7 +89,7 @@ class FleetCallLeaseTest {
         fleet.closeLater(new FleetAgentServer(r2.group()).serve(slowRail(railRuns), rail));
 
         AgentServing outer = AgentServing.of("disruption-desk", Disruption.class, Option.class).withSpace("desk")
-                .withLease(Duration.ofSeconds(6)); // renewed every 2 s: slack for a loaded build machine
+                .withLease(Duration.ofSeconds(10)); // renewed every 3.3 s: a renewal can reach the other replica late
         for (TcpFleet.Peer replica : new TcpFleet.Peer[] {a, b}) {
             FleetAgents agents = FleetAgents.over(replica.group(), replica.identity().peerId())
                     .timeout(Duration.ofSeconds(60));
