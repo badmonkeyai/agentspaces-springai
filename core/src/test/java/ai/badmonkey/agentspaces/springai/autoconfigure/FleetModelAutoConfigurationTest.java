@@ -16,6 +16,7 @@
 package ai.badmonkey.agentspaces.springai.autoconfigure;
 
 import ai.badmonkey.agentspaces.springai.model.FleetChatModel;
+import ai.badmonkey.agentspaces.springai.model.ModelCards;
 import ai.badmonkey.agentspaces.springai.model.ModelCatalog;
 import ai.badmonkey.agentspaces.springai.model.ModelRequestRouter;
 import ai.badmonkey.agentspaces.springai.model.ModelServer;
@@ -87,6 +88,33 @@ class FleetModelAutoConfigurationTest {
                     assertThat(context).hasSingleBean(StreamChunkingPolicy.class);
                     assertThat(context.getBean(ModelServer.class).isRunning()).isTrue();
                 });
+    }
+
+    @Test
+    void aServerPublishesAModelCardPerModelOnlyWhenAsked() {
+        runner().withPropertyValues("agentspaces.springai.model-server.enabled=true",
+                        "agentspaces.springai.model-server.models=m1",
+                        "agentspaces.springai.model-server.card.publish=true",
+                        "agentspaces.springai.model-server.card.licence=Apache-2.0",
+                        "agentspaces.springai.model-server.card.engine=provider")
+                .withUserConfiguration(Provider.class)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    ModelCards.Publisher publisher = context.getBean(ModelCards.Publisher.class);
+                    assertThat(publisher.isRunning()).isTrue();
+                    assertThat(publisher.cards()).singleElement().satisfies(card -> {
+                        assertThat(card.name()).isEqualTo("m1");
+                        assertThat(card.tasks()).containsExactly("chat");
+                        assertThat(card.licence()).isEqualTo("Apache-2.0");
+                        assertThat(card.engine()).isEqualTo("provider");
+                        assertThat(card.version()).isEmpty();
+                        assertThat(card.modality()).isEmpty();
+                    });
+                });
+        runner().withPropertyValues("agentspaces.springai.model-server.enabled=true",
+                        "agentspaces.springai.model-server.models=m1")
+                .withUserConfiguration(Provider.class)
+                .run(context -> assertThat(context).doesNotHaveBean(ModelCards.Publisher.class));
     }
 
     @Test

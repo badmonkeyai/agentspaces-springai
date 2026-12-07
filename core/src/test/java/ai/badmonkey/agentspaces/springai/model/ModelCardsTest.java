@@ -68,7 +68,7 @@ class ModelCardsTest {
             assertThat(ModelCards.find(fleet, "chat")).isEmpty();
 
             try (ModelCards.Publisher publisher = new ModelCards.Publisher(fleet, List.of("desk-model"),
-                    List.of("chat"), Duration.ofMinutes(5), Map.of("upstream", "test"), scheduler.scheduler())) {
+                    ModelCards.Details.of("chat"), Duration.ofMinutes(5), scheduler.scheduler())) {
                 publisher.start();
                 assertThat(publisher.isRunning()).isTrue();
                 assertThat(publisher.cards()).singleElement().extracting(ModelCard::name).isEqualTo("desk-model");
@@ -104,6 +104,52 @@ class ModelCardsTest {
             assertThatThrownBy(() -> ModelCards.resolve(fleet, "chat", Duration.ofMillis(150)))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("no authorized model card");
+        }
+    }
+    @Test
+    void aCardSaysOnlyWhatWasConfiguredAboutItsModel() throws Exception {
+        try (TestPeer peer = TestPeer.start("model-cards-test-3", "g", freePort(), 0, "model-requests");
+             AgentSpaces spaces = new AgentSpaces(peer.identity, InstantSource.system())) {
+            spaces.register("g", peer.runtime.id(), peer.runtime, peer.discovery);
+            FleetContext fleet = new FleetContext(spaces, "g", peer.identity, (p, op, scope) -> true);
+
+            ModelCard bare = ModelCards.publish(fleet, "m-bare", ModelCards.Details.of("chat"), Duration.ofMinutes(5))
+                    .orElseThrow();
+            assertThat(bare.licence()).isEmpty();
+            assertThat(bare.engine()).isEmpty();
+            assertThat(bare.version()).isEmpty();
+            assertThat(bare.modality()).isEmpty();
+            assertThat(bare.id()).doesNotContain("@");
+
+            ModelCard described = ModelCards.publish(fleet, "m-described",
+                    new ModelCards.Details(List.of("chat"), "2", "text", "Apache-2.0", "ollama", Map.of("upstream", "u")),
+                    Duration.ofMinutes(5)).orElseThrow();
+            assertThat(described.version()).isEqualTo("2");
+            assertThat(described.modality()).isEqualTo("text");
+            assertThat(described.licence()).isEqualTo("Apache-2.0");
+            assertThat(described.engine()).isEqualTo("ollama");
+            assertThat(described.provenance()).containsEntry("upstream", "u");
+            assertThat(described.id()).contains("/model/m-described@2/");
+        }
+    }
+
+    @Test
+    void aGroupWithoutDiscoveryHasNoCardsAndNothingThrows() throws Exception {
+        FleetTaskScheduler scheduler = new FleetTaskScheduler(null);
+        try (TestPeer peer = TestPeer.start("model-cards-test-4", "g", freePort(), 0, "model-requests");
+             AgentSpaces spaces = new AgentSpaces(peer.identity, InstantSource.system())) {
+            spaces.register("g", peer.runtime.id(), peer.runtime, null);
+            FleetContext fleet = new FleetContext(spaces, "g", peer.identity, (p, op, scope) -> true);
+
+            assertThat(ModelCards.publish(fleet, "m1", ModelCards.Details.of("chat"), Duration.ofMinutes(5))).isEmpty();
+            assertThat(ModelCards.find(fleet, "chat")).isEmpty();
+            try (ModelCards.Publisher publisher = new ModelCards.Publisher(fleet, List.of("m1"),
+                    ModelCards.Details.of("chat"), Duration.ofMinutes(5), scheduler.scheduler())) {
+                publisher.start();
+                assertThat(publisher.cards()).isEmpty();
+            }
+        } finally {
+            scheduler.destroy();
         }
     }
 }

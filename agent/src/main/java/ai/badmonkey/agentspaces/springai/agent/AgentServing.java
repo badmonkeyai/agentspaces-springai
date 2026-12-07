@@ -31,7 +31,11 @@ import java.util.Objects;
  * @param space          the space to take from, or empty for the group's sole space
  * @param lease          the take lease; {@link FleetLeaseFeature} renews it while the run makes progress
  * @param concurrency    concurrent runs per replica
- * @param session        {@code entry}: the session id is the input's {@code aspace.session} tag; {@code none}: one session per run
+ * @param session        whether Spring AI Agent's {@code SessionFeature} keeps the run's turns: {@code entry}, in the
+ *                       session the input's {@code aspace.session} tag names; {@code none}, not at all (the agent keeps
+ *                       its own, e.g. through {@code FleetSessionAdvisors}). Either way the run's
+ *                       {@code RunIdentification.sessionId()} is the input's {@code aspace.session} tag when it has one,
+ *                       so an interrupt and an A2A task carry the caller's session, and the run id when it has none
  * @param maxAttempts    failed attempts of one run on this replica before it answers {@link AgentFailed}
  * @param version        the agent's semantic version, carried on the card (§3.9)
  * @param compatibleFrom the oldest checkpoint version this build continues (§3.9)

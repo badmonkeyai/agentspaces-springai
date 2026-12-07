@@ -60,7 +60,8 @@ public class SpringAiAgentAutoConfiguration {
     @ConditionalOnMissingBean
     @ConditionalOnBean(FleetContext.class)
     public FleetAgentServer fleetAgentServer(FleetContext fleet, SpringAiAgentProperties properties,
-                                             ObjectProvider<org.springframework.ai.session.SessionService> sessions) {
+                                             ObjectProvider<org.springframework.ai.session.SessionService> sessions,
+                                             org.springframework.core.env.Environment environment) {
         SpringAiAgentProperties.Checkpoint c = properties.checkpoint();
         FleetAgentServer server = new FleetAgentServer(fleet.group()).checkpoints(new CheckpointSettings(c.space(),
                 c.lease(), c.interruptedLease(), c.maxBytes().toBytes(), c.incompatibleAttempts(), c.loadTimeout()));
@@ -70,6 +71,7 @@ public class SpringAiAgentAutoConfiguration {
         long services = sessions.stream().count();
         boolean anyEntrySession = properties.serve().stream()
                 .anyMatch(s -> s.session() == null || "entry".equals(s.session()));
+        boolean memoryOn = environment.getProperty("agentspaces.springai.memory.enabled", Boolean.class, false);
         if (feature && services == 1) {
             sessions.ifUnique(server::sessions);
         } else if (services > 0) {
@@ -80,12 +82,13 @@ public class SpringAiAgentAutoConfiguration {
                             : "served agents run without session memory: session memory is on, and"
                             + " org.springframework.experimental.ai:spring-ai-agent-session is not on the classpath;"
                             + " add it");
-        } else if (feature && anyEntrySession) {
-            // SRAD §10.17 item 2: warn when served agents expect session=entry but no SessionService bean exists.
+        } else if (memoryOn && anyEntrySession) {
+            // SRAD §10.17 item 2: session memory is asked for, yet nothing provides it to served agents. An application
+            // that never turned memory on is not warned: session=entry is the default.
             System.getLogger(SpringAiAgentAutoConfiguration.class.getName()).log(System.Logger.Level.WARNING,
-                    "served agents run without session memory: no SessionService bean is defined; enable"
-                            + " agentspaces.springai.memory.enabled=true or declare a SessionService bean"
-                            + " (or set serve[].session=none)");
+                    "served agents run without session memory: agentspaces.springai.memory.enabled=true, but no"
+                            + " SessionService bean is defined; check the session memory auto-configuration, declare"
+                            + " a SessionService bean, or set serve[].session=none");
         }
         return server;
     }

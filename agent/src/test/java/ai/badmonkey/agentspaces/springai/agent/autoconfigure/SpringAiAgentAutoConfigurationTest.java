@@ -35,6 +35,7 @@ import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 import java.time.InstantSource;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -157,6 +158,64 @@ class SpringAiAgentAutoConfigurationTest {
                     assertThat(meters.find("agentspaces.agent.lapses").functionCounter()).isNotNull();
                     assertThat(meters.find("agentspaces.agent.checkpoint.writes").functionCounter()).isNotNull();
                 });
+    }
+
+    /** The warnings {@code SpringAiAgentAutoConfiguration} logs while {@code body} runs. */
+    private static List<String> warningsDuring(Runnable body) {
+        List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.logging.Logger log = java.util.logging.Logger.getLogger(SpringAiAgentAutoConfiguration.class.getName());
+        java.util.logging.Handler capture = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                if (record.getLevel().intValue() >= java.util.logging.Level.WARNING.intValue()) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        log.addHandler(capture);
+        try {
+            body.run();
+        } finally {
+            log.removeHandler(capture);
+        }
+        return warnings;
+    }
+
+    private ApplicationContextRunner servingRailDesk() {
+        return runner.withBean(FleetContext.class, () -> fleet)
+                .withBean("railAgent", Agent.class, SpringAiAgentAutoConfigurationTest::rail)
+                .withPropertyValues(
+                        "agentspaces.springai.agent.checkpoint.allow-plaintext=true",
+                        "agentspaces.springai.agent.serve[0].name=rail-desk",
+                        "agentspaces.springai.agent.serve[0].bean=railAgent",
+                        "agentspaces.springai.agent.serve[0].input=" + Disruption.class.getName(),
+                        "agentspaces.springai.agent.serve[0].output=" + Option.class.getName(),
+                        "agentspaces.springai.agent.serve[0].space=desk");
+    }
+
+    @Test
+    void sessionMemoryTurnedOnWithNoSessionServiceIsWarnedAbout() {
+        List<String> warnings = warningsDuring(() -> servingRailDesk()
+                .withPropertyValues("agentspaces.springai.memory.enabled=true")
+                .run(context -> assertThat(context).hasNotFailed()));
+        assertThat(warnings).anySatisfy(w -> assertThat(w).contains("memory.enabled=true")
+                .contains("no SessionService bean"));
+    }
+
+    @Test
+    void servedAgentsWithoutSessionMemoryAreNotWarnedAboutIt() {
+        // session=entry is the default, so an application that never turned memory on hears nothing
+        List<String> warnings = warningsDuring(() -> servingRailDesk()
+                .run(context -> assertThat(context).hasNotFailed()));
+        assertThat(warnings).noneSatisfy(w -> assertThat(w).contains("session memory"));
     }
 
     @Test

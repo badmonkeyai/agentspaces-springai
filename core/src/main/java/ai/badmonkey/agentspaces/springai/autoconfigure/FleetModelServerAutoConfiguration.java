@@ -128,23 +128,25 @@ public class FleetModelServerAutoConfiguration {
     }
 
     /**
-     * Publishes signed {@link ai.badmonkey.agentspaces.api.ad.ModelCard}s for the server's models when
-     * {@code agentspaces.springai.model-server.publish-card=true}.
+     * Publishes a signed {@link ai.badmonkey.agentspaces.api.ad.ModelCard} per served model when
+     * {@code agentspaces.springai.model-server.card.publish=true}, and again before each card's lease runs out.
      *
      * @param fleet      the fleet context
      * @param catalog    the served models
-     * @param scheduler  the scheduler for periodic re-publication
+     * @param scheduler  the scheduler for publishing again
      * @param properties the properties
      * @return the publisher
      */
     @Bean
     @ConditionalOnMissingBean
-    @ConditionalOnProperty(prefix = "agentspaces.springai.model-server", name = "publish-card", havingValue = "true")
+    @ConditionalOnProperty(prefix = "agentspaces.springai.model-server.card", name = "publish", havingValue = "true")
     public ModelCards.Publisher modelCardPublisher(FleetContext fleet, ModelCatalog catalog,
                                                    FleetTaskScheduler scheduler,
                                                    AgentSpacesSpringAiProperties properties) {
-        return new ModelCards.Publisher(fleet, catalog.models(), java.util.List.of("chat"),
-                properties.modelServer().cardTtl(), Map.of("upstream", "agentspaces-springai ModelServer"),
-                scheduler.scheduler());
+        AgentSpacesSpringAiProperties.Card card = properties.modelServer().card();
+        return new ModelCards.Publisher(fleet, catalog.models(),
+                new ModelCards.Details(card.tasks(), card.version(), card.modality(), card.licence(), card.engine(),
+                        Map.of("upstream", "agentspaces-springai ModelServer")),
+                card.ttl(), scheduler.scheduler());
     }
 }

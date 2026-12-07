@@ -386,8 +386,7 @@ public record AgentSpacesSpringAiProperties(
      * @param concurrency     how many requests this server works at once
      * @param modelBeans      model name to ChatModel bean name, when several providers are present
      * @param extras          provider extras accepted from requests and applied by default, per model
-     * @param publishCard     publish a signed {@code ModelCard} per served model in the group's discovery
-     * @param cardTtl         lease of published {@code ModelCard}s; refreshed at a third of this duration
+     * @param card            the {@code ModelCard}s this server publishes for its models
      */
     public record ModelServer(
             @DefaultValue("false") boolean enabled,
@@ -403,8 +402,7 @@ public record AgentSpacesSpringAiProperties(
             @DefaultValue("4") int concurrency,
             @DefaultValue Map<String, String> modelBeans,
             @DefaultValue Extras extras,
-            @DefaultValue("false") boolean publishCard,
-            @DefaultValue("15m") Duration cardTtl) {
+            @DefaultValue Card card) {
 
         /** Validates the values. */
         @ConstructorBinding
@@ -423,7 +421,6 @@ public record AgentSpacesSpringAiProperties(
                 throw new IllegalArgumentException(
                         "agentspaces.springai.model-server.chunk-max-deltas must be positive");
             }
-            positive(cardTtl, "agentspaces.springai.model-server.card-ttl");
         }
 
         /** Compatibility constructor without card publication fields. */
@@ -432,14 +429,49 @@ public record AgentSpacesSpringAiProperties(
                            Duration chunkLease, Duration responseLease, int concurrency,
                            Map<String, String> modelBeans, Extras extras) {
             this(enabled, space, models, routing, prices, lease, chunkInterval, chunkMaxDeltas, chunkLease,
-                    responseLease, concurrency, modelBeans, extras, false, Duration.ofMinutes(15));
+                    responseLease, concurrency, modelBeans, extras, Card.defaults());
         }
 
         static ModelServer defaults() {
             return new ModelServer(false, "model-requests", List.of(), Routing.MODEL, Map.of(),
                     Duration.ofMinutes(2), Duration.ofMillis(100), 32, Duration.ofMinutes(2),
-                    Duration.ofMinutes(10), 4, Map.of(), new Extras(Map.of(), Map.of()),
-                    false, Duration.ofMinutes(15));
+                    Duration.ofMinutes(10), 4, Map.of(), new Extras(Map.of(), Map.of()), Card.defaults());
+        }
+    }
+
+    /**
+     * The signed {@code ModelCard}s a model server publishes for its models (SPEC §6.1a.1), so callers find a model by
+     * its card. Every served model gets one card with these values; a value nobody configured stays empty rather than
+     * claiming something about the model.
+     *
+     * @param publish  publish a card per served model in the group's discovery
+     * @param ttl      the card's lease; the server publishes it again at a third of this
+     * @param tasks    the task kinds the models serve, e.g. {@code chat}
+     * @param version  the models' version; empty when unknown
+     * @param modality the modality, e.g. {@code text}; empty when unknown
+     * @param licence  the licence identifier, e.g. {@code Apache-2.0}; empty when unknown
+     * @param engine   what serves them: {@code provider}, {@code ollama}, {@code vllm}, ...; empty when unknown
+     */
+    public record Card(
+            @DefaultValue("false") boolean publish,
+            @DefaultValue("15m") Duration ttl,
+            @DefaultValue("chat") List<String> tasks,
+            @DefaultValue("") String version,
+            @DefaultValue("") String modality,
+            @DefaultValue("") String licence,
+            @DefaultValue("") String engine) {
+
+        /** Validates the values. */
+        public Card {
+            tasks = List.copyOf(tasks);
+            positive(ttl, "agentspaces.springai.model-server.card.ttl");
+            if (tasks.isEmpty()) {
+                throw new IllegalArgumentException("agentspaces.springai.model-server.card.tasks must name a task");
+            }
+        }
+
+        static Card defaults() {
+            return new Card(false, Duration.ofMinutes(15), List.of("chat"), "", "", "", "");
         }
     }
 

@@ -54,8 +54,9 @@ import java.util.function.Supplier;
  * from its checkpoint, continues after the last completed step.
  *
  * <p>Per taken entry: the run id is {@code <serving>:<entry id>}, so a re-take on any replica derives the same id,
- * which is what checkpoints key on; the session id is the input's {@code aspace.session} tag. When the run has a
- * checkpoint, this build's compatibility with it is checked first (§3.9): an incompatible build writes an
+ * which is what checkpoints key on; the session id is the input's {@code aspace.session} tag, whatever the serving's
+ * {@code session} (which only says whether {@code SessionFeature} keeps the turns), or the run id without one. When the
+ * run has a checkpoint, this build's compatibility with it is checked first (§3.9): an incompatible build writes an
  * {@link AgentLapse} and lets its take lapse, and the run ends with {@link AgentFailed} after
  * {@code incompatible-attempts} lapses, never restarting from its input. The user's agent runs inside a
  * {@link ServedAgent} carrying {@link FleetLeaseFeature}, {@link CheckpointFeature} over a

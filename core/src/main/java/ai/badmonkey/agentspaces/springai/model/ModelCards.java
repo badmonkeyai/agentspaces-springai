@@ -18,6 +18,7 @@ package ai.badmonkey.agentspaces.springai.model;
 import ai.badmonkey.agentspaces.agent.AgentSpaces;
 import ai.badmonkey.agentspaces.api.ad.ModelCard;
 import ai.badmonkey.agentspaces.api.spi.Authorizer;
+import ai.badmonkey.agentspaces.discovery.DiscoveryService;
 import ai.badmonkey.agentspaces.identity.AdvertisementSigner;
 import ai.badmonkey.agentspaces.springai.FleetContext;
 import org.springframework.context.SmartLifecycle;
@@ -36,14 +37,15 @@ import java.util.concurrent.ScheduledFuture;
 /**
  * Signed {@link ModelCard} publishing and authorized discovery for the fleet model service (SPEC §6.1a.1).
  *
- * <p>A model server publishes a signed {@link ModelCard} per served model and refreshes it on a
- * {@link TaskScheduler} before its lease expires. Callers resolve a card for a task (for example {@code chat})
- * only from issuers and servers permitted {@link Authorizer.Operation#MODEL_SERVE} for that model, preventing
- * unauthorized peers from hijacking model routing.
+ * <p>A model server publishes a signed {@link ModelCard} per served model and publishes it again on a
+ * {@link TaskScheduler} before its lease runs out. Callers resolve a card for a task (for example {@code chat}) only
+ * from issuers and servers permitted {@link Authorizer.Operation#MODEL_SERVE} for that model, so an unauthorized peer
+ * cannot redirect model requests. In a group wired without discovery there are no cards: publishing does nothing (and
+ * says so once) and finding finds nothing.
  */
 public final class ModelCards {
 
-    /** Default card lease; refreshed at a third of this duration. */
+    /** Default card lease; published again at a third of this duration. */
     public static final Duration DEFAULT_TTL = Duration.ofMinutes(15);
 
     private static final System.Logger LOG = System.getLogger(ModelCards.class.getName());
@@ -52,37 +54,80 @@ public final class ModelCards {
     }
 
     /**
+     * What a card says about its model, beyond its name and server. A value nobody configured stays empty rather than
+     * claiming something about the model.
+     *
+     * @param tasks      the task kinds served, e.g. {@code chat}
+     * @param version    the model's version; empty when unknown
+     * @param modality   the modality, e.g. {@code text}; empty when unknown
+     * @param licence    the licence identifier; empty when unknown
+     * @param engine     what serves it: {@code provider}, {@code ollama}, ...; empty when unknown
+     * @param provenance provenance metadata, e.g. {@code upstream}
+     */
+    public record Details(List<String> tasks, String version, String modality, String licence, String engine,
+                          Map<String, String> provenance) {
+
+        public Details {
+            tasks = List.copyOf(Objects.requireNonNull(tasks, "tasks"));
+            version = version == null ? "" : version;
+            modality = modality == null ? "" : modality;
+            licence = licence == null ? "" : licence;
+            engine = engine == null ? "" : engine;
+            provenance = provenance == null ? Map.of() : Map.copyOf(provenance);
+        }
+
+        /** A card that says only which tasks the model serves. */
+        public static Details of(String... tasks) {
+            return new Details(List.of(tasks), "", "", "", "", Map.of());
+        }
+    }
+
+    /**
+     * The group's discovery service, or empty when the group was wired without one.
+     *
+     * @param group the group
+     * @return its discovery service
+     */
+    static Optional<DiscoveryService> discovery(AgentSpaces.GroupContext group) {
+        try {
+            return Optional.of(group.discovery());
+        } catch (IllegalStateException e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
      * Signs and publishes a {@link ModelCard} naming this peer as a server of {@code model}.
      *
-     * @param fleet      the fleet context
-     * @param model      the model name
-     * @param tasks      served task kinds (for example {@code List.of("chat")})
-     * @param ttl        the card's lease duration
-     * @param provenance optional provenance metadata
-     * @return the published card
+     * @param fleet   the fleet context
+     * @param model   the model name
+     * @param details what the card says about the model
+     * @param ttl     the card's lease
+     * @return the card, or empty when the group has no discovery to publish it in
      */
-    public static ModelCard publish(FleetContext fleet, String model, List<String> tasks, Duration ttl,
-                                    Map<String, String> provenance) {
+    public static Optional<ModelCard> publish(FleetContext fleet, String model, Details details, Duration ttl) {
         Objects.requireNonNull(fleet, "fleet");
         Objects.requireNonNull(model, "model");
-        Objects.requireNonNull(tasks, "tasks");
+        Objects.requireNonNull(details, "details");
         Objects.requireNonNull(ttl, "ttl");
         AgentSpaces.GroupContext group = fleet.group();
-        Instant issued = group.clock() != null ? group.clock().instant() : Instant.now();
-        ModelCard card = new ModelCard(
-                "aspace://" + group.id().value() + "/model/" + model + "@1/" + fleet.peerId().value(),
-                fleet.peerId(), group.id(), issued, ttl, model, "1", tasks, "text", Map.of(),
-                "Apache-2.0", provenance == null ? Map.of() : provenance, Map.of(), Map.of(),
-                Map.of(), "provider", List.of(fleet.peerId()));
-        if (group.discovery() != null) {
-            group.discovery().publish(new AdvertisementSigner().sign(card, fleet.identity()));
+        Optional<DiscoveryService> discovery = discovery(group);
+        if (discovery.isEmpty()) {
+            return Optional.empty();
         }
-        return card;
+        Instant issued = group.clock() != null ? group.clock().instant() : Instant.now();
+        String id = "aspace://" + group.id().value() + "/model/" + model
+                + (details.version().isEmpty() ? "" : "@" + details.version()) + "/" + fleet.peerId().value();
+        ModelCard card = new ModelCard(id, fleet.peerId(), group.id(), issued, ttl, model, details.version(),
+                details.tasks(), details.modality(), Map.of(), details.licence(), details.provenance(), Map.of(),
+                Map.of(), Map.of(), details.engine(), List.of(fleet.peerId()));
+        discovery.get().publish(new AdvertisementSigner().sign(card, fleet.identity()));
+        return Optional.of(card);
     }
 
     /**
      * Finds the first authorized {@link ModelCard} (ordered by model name) that serves {@code task} and names at
-     * least one authorized server peer.
+     * least one authorized server.
      *
      * @param fleet the fleet context (supplies discovery and authorizer)
      * @param task  the task kind, such as {@code chat}
@@ -91,12 +136,8 @@ public final class ModelCards {
     public static Optional<ModelCard> find(FleetContext fleet, String task) {
         Objects.requireNonNull(fleet, "fleet");
         Objects.requireNonNull(task, "task");
-        AgentSpaces.GroupContext group = fleet.group();
-        if (group.discovery() == null) {
-            return Optional.empty();
-        }
-        return group.discovery().find(ModelCard.class, card -> isAuthorized(fleet, card, task)).stream()
-                .min(Comparator.comparing(ModelCard::name));
+        return discovery(fleet.group()).flatMap(d -> d.find(ModelCard.class, card -> isAuthorized(fleet, card, task))
+                .stream().min(Comparator.comparing(ModelCard::name)));
     }
 
     /**
@@ -150,10 +191,10 @@ public final class ModelCards {
 
         private final FleetContext fleet;
         private final List<String> models;
-        private final List<String> tasks;
+        private final Details details;
         private final Duration ttl;
-        private final Map<String, String> provenance;
         private final TaskScheduler scheduler;
+        private volatile boolean saidNoDiscovery;
         private volatile ScheduledFuture<?> refresher;
         private volatile List<ModelCard> cards = List.of();
         private volatile boolean running;
@@ -161,20 +202,18 @@ public final class ModelCards {
         /**
          * Creates a publisher for the given model names.
          *
-         * @param fleet      the fleet context
-         * @param models     the served model names
-         * @param tasks      the tasks each model serves (for example {@code List.of("chat")})
-         * @param ttl        the card lease
-         * @param provenance optional provenance metadata
-         * @param scheduler  the scheduler for periodic re-publication
+         * @param fleet     the fleet context
+         * @param models    the served model names
+         * @param details   what each card says about its model
+         * @param ttl       the card lease
+         * @param scheduler the scheduler for publishing again
          */
-        public Publisher(FleetContext fleet, List<String> models, List<String> tasks, Duration ttl,
-                         Map<String, String> provenance, TaskScheduler scheduler) {
+        public Publisher(FleetContext fleet, List<String> models, Details details, Duration ttl,
+                         TaskScheduler scheduler) {
             this.fleet = Objects.requireNonNull(fleet, "fleet");
             this.models = List.copyOf(Objects.requireNonNull(models, "models"));
-            this.tasks = List.copyOf(Objects.requireNonNull(tasks, "tasks"));
+            this.details = Objects.requireNonNull(details, "details");
             this.ttl = Objects.requireNonNull(ttl, "ttl");
-            this.provenance = provenance == null ? Map.of() : Map.copyOf(provenance);
             this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         }
 
@@ -225,10 +264,18 @@ public final class ModelCards {
         }
 
         void publishAllSafely() {
+            if (discovery(fleet.group()).isEmpty()) {
+                if (!saidNoDiscovery) {
+                    saidNoDiscovery = true;
+                    LOG.log(System.Logger.Level.WARNING, "model cards are not published: group '" + fleet.groupName()
+                            + "' has no discovery");
+                }
+                return;
+            }
             List<ModelCard> published = new ArrayList<>(models.size());
             for (String model : models) {
                 try {
-                    published.add(publish(fleet, model, tasks, ttl, provenance));
+                    publish(fleet, model, details, ttl).ifPresent(published::add);
                 } catch (RuntimeException e) {
                     LOG.log(System.Logger.Level.WARNING,
                             "model-card publish failed for '" + model + "'; will retry on next refresh", e);

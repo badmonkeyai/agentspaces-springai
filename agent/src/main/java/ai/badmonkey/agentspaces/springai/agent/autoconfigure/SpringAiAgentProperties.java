@@ -60,7 +60,9 @@ public record SpringAiAgentProperties(@DefaultValue("true") boolean enabled,
      * @param space          the space to take from; empty for the group's sole space
      * @param lease          the take lease
      * @param concurrency    concurrent runs per replica
-     * @param session        {@code entry} or {@code none}
+     * @param session        {@code entry}: {@code SessionFeature} keeps the run's turns in the input's
+     *                       {@code aspace.session}; {@code none}: no {@code SessionFeature}. Either way the run's session
+     *                       id is that tag when the input has one
      * @param maxAttempts    failed attempts of one run on a replica before it answers {@code AgentFailed}
      * @param version        the agent's semantic version; defaults to {@code 0.0.0}
      * @param compatibleFrom the oldest checkpoint version this build continues; defaults to the same major
