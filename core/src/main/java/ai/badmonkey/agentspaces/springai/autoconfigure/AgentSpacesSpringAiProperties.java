@@ -16,6 +16,7 @@
 package ai.badmonkey.agentspaces.springai.autoconfigure;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
 import java.time.Duration;
@@ -385,6 +386,8 @@ public record AgentSpacesSpringAiProperties(
      * @param concurrency     how many requests this server works at once
      * @param modelBeans      model name to ChatModel bean name, when several providers are present
      * @param extras          provider extras accepted from requests and applied by default, per model
+     * @param publishCard     publish a signed {@code ModelCard} per served model in the group's discovery
+     * @param cardTtl         lease of published {@code ModelCard}s; refreshed at a third of this duration
      */
     public record ModelServer(
             @DefaultValue("false") boolean enabled,
@@ -399,9 +402,12 @@ public record AgentSpacesSpringAiProperties(
             @DefaultValue("10m") Duration responseLease,
             @DefaultValue("4") int concurrency,
             @DefaultValue Map<String, String> modelBeans,
-            @DefaultValue Extras extras) {
+            @DefaultValue Extras extras,
+            @DefaultValue("false") boolean publishCard,
+            @DefaultValue("15m") Duration cardTtl) {
 
         /** Validates the values. */
+        @ConstructorBinding
         public ModelServer {
             models = List.copyOf(models);
             prices = Map.copyOf(prices);
@@ -417,12 +423,23 @@ public record AgentSpacesSpringAiProperties(
                 throw new IllegalArgumentException(
                         "agentspaces.springai.model-server.chunk-max-deltas must be positive");
             }
+            positive(cardTtl, "agentspaces.springai.model-server.card-ttl");
+        }
+
+        /** Compatibility constructor without card publication fields. */
+        public ModelServer(boolean enabled, String space, List<String> models, Routing routing,
+                           Map<String, Double> prices, Duration lease, Duration chunkInterval, int chunkMaxDeltas,
+                           Duration chunkLease, Duration responseLease, int concurrency,
+                           Map<String, String> modelBeans, Extras extras) {
+            this(enabled, space, models, routing, prices, lease, chunkInterval, chunkMaxDeltas, chunkLease,
+                    responseLease, concurrency, modelBeans, extras, false, Duration.ofMinutes(15));
         }
 
         static ModelServer defaults() {
             return new ModelServer(false, "model-requests", List.of(), Routing.MODEL, Map.of(),
                     Duration.ofMinutes(2), Duration.ofMillis(100), 32, Duration.ofMinutes(2),
-                    Duration.ofMinutes(10), 4, Map.of(), new Extras(Map.of(), Map.of()));
+                    Duration.ofMinutes(10), 4, Map.of(), new Extras(Map.of(), Map.of()),
+                    false, Duration.ofMinutes(15));
         }
     }
 

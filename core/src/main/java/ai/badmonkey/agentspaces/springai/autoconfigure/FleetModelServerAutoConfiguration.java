@@ -19,6 +19,7 @@ import ai.badmonkey.agentspaces.api.spi.Authorizer;
 import ai.badmonkey.agentspaces.springai.FleetContext;
 import ai.badmonkey.agentspaces.springai.FleetTaskScheduler;
 import ai.badmonkey.agentspaces.springai.model.FleetChatModel;
+import ai.badmonkey.agentspaces.springai.model.ModelCards;
 import ai.badmonkey.agentspaces.springai.model.ModelCatalog;
 import ai.badmonkey.agentspaces.springai.model.ModelRequestRouter;
 import ai.badmonkey.agentspaces.springai.model.ModelServer;
@@ -124,5 +125,26 @@ public class FleetModelServerAutoConfiguration {
                 new ModelServer.Settings(server.lease(), server.chunkLease(), server.responseLease(),
                         server.concurrency(), new ProviderExtras.Policy(server.extras().allowed(),
                         server.extras().defaults())));
+    }
+
+    /**
+     * Publishes signed {@link ai.badmonkey.agentspaces.api.ad.ModelCard}s for the server's models when
+     * {@code agentspaces.springai.model-server.publish-card=true}.
+     *
+     * @param fleet      the fleet context
+     * @param catalog    the served models
+     * @param scheduler  the scheduler for periodic re-publication
+     * @param properties the properties
+     * @return the publisher
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "agentspaces.springai.model-server", name = "publish-card", havingValue = "true")
+    public ModelCards.Publisher modelCardPublisher(FleetContext fleet, ModelCatalog catalog,
+                                                   FleetTaskScheduler scheduler,
+                                                   AgentSpacesSpringAiProperties properties) {
+        return new ModelCards.Publisher(fleet, catalog.models(), java.util.List.of("chat"),
+                properties.modelServer().cardTtl(), Map.of("upstream", "agentspaces-springai ModelServer"),
+                scheduler.scheduler());
     }
 }

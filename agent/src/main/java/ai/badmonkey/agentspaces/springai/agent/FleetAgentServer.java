@@ -303,8 +303,8 @@ public final class FleetAgentServer {
         SpaceCheckpointStore store = parts.store();
         Map<String, String> inputTags = context.taken().tags();
         String runId = serving.name() + ":" + context.entryId();
-        String sessionId = serving.session().equals("entry") && inputTags.containsKey("aspace.session")
-                ? inputTags.get("aspace.session") : runId;
+        String taggedSession = inputTags.get("aspace.session");
+        String sessionId = taggedSession != null && !taggedSession.isBlank() ? taggedSession : runId;
         Map<String, String> replyTags = replyTags(inputTags);
         RunIdentification id = new RunIdentification(sessionId, runId);
         int attempt = 1;

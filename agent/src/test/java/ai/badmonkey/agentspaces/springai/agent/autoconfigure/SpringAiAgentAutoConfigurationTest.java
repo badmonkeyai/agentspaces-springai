@@ -121,7 +121,8 @@ class SpringAiAgentAutoConfigurationTest {
                         "agentspaces.springai.agent.serve[0].version=2.3.1",
                         "agentspaces.springai.agent.serve[0].interrupt.desk=#duty-managers",
                         "agentspaces.springai.agent.serve[0].interrupt.on-reject=resume",
-                        "agentspaces.springai.agent.serve[0].interrupt.within=2h")
+                        "agentspaces.springai.agent.serve[0].interrupt.within=2h",
+                        "agentspaces.springai.agent.serve[0].interrupt.answer-from=either")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(FleetAgents.class).hasSingleBean(FleetAgentServer.class);
@@ -130,6 +131,7 @@ class SpringAiAgentAutoConfigurationTest {
                     assertThat(interrupt.desk()).isEqualTo("#duty-managers");
                     assertThat(interrupt.onReject()).isEqualTo("resume");
                     assertThat(interrupt.within()).isEqualTo(java.time.Duration.ofHours(2));
+                    assertThat(interrupt.answerFrom()).isEqualTo("either");
                     ServedAgents served = context.getBean(ServedAgents.class);
                     assertThat(served.bound()).singleElement().satisfies(b -> {
                         assertThat(b.agentId().localName()).isEqualTo("rail-desk");

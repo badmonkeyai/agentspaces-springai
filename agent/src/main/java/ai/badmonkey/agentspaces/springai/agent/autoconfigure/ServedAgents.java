@@ -106,7 +106,8 @@ public class ServedAgents implements SmartInitializingSingleton, DisposableBean 
                     entry.version(), entry.compatibleFrom(), entry.checkpoint(),
                     entry.interrupt() == null ? "" : entry.interrupt().desk(),
                     entry.interrupt() == null ? "fail" : entry.interrupt().onReject(),
-                    entry.interrupt() == null ? null : entry.interrupt().within());
+                    entry.interrupt() == null ? null : entry.interrupt().within(),
+                    entry.interrupt() == null ? "" : entry.interrupt().answerFrom());
             fleet.spaces().register(name, server.takesFor(agent, serving));
             bound.add(server.serve(agent, serving));
         }

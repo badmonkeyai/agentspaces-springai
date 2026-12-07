@@ -203,6 +203,24 @@ public class FleetAgentServerTest {
     }
 
     @Test
+    @Timeout(30)
+    void theSessionTagIsPreservedOnRunIdentificationEvenWhenSessionIsNone() throws Exception {
+        AtomicReference<String> sessionId = new AtomicReference<>();
+        AgentServing serving = new AgentServing("desk-no-session", "", Disruption.class, Option.class, "desk",
+                Duration.ofMinutes(1), 1, "none", 3, "1.0.0", null, false);
+        serve(agent("rail", Disruption.class, Option.class, (d, c) -> {
+            sessionId.set(c.getRunId().sessionId());
+            return rail(d, c);
+        }), serving);
+
+        desk.write(new Disruption("T2b", "storm"), Lease.of(Duration.ofMinutes(1)),
+                Map.of("aspace.action", "desk-no-session.desk-no-session", "aspace.session", "case-T2b",
+                        FleetAgent.REPLY_TAG, "r-2b"));
+        await(() -> desk.readAllEntries(Template.of(Option.class), 10));
+        assertThat(sessionId.get()).isEqualTo("case-T2b");
+    }
+
+    @Test
     @Timeout(60)
     void theLeaseIsRenewedWhileTheRunMakesProgress() throws Exception {
         // Three nodes of 1.5 s under a 2 s lease: the run outlasts its lease unless each node renews it, and a lapsed

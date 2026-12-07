@@ -75,14 +75,17 @@ public record SpringAiAgentProperties(@DefaultValue("true") boolean enabled,
     }
 
     /**
-     * Who answers a served run's interrupt (srad/agentspaces-springai-agent.md §3.5, SAA-H-02, H-06).
+     * Who answers a served run's interrupt (srad/agentspaces-springai-agent.md §3.5, SAA-H-02, H-06, SAA-A-05).
      *
-     * @param desk     the desk asked ({@code #name} or a full card id); empty: the caller answers
-     * @param onReject {@code fail} (a rejection ends the run with {@code AgentFailed}) or {@code resume} (the run
-     *                 resumes with {@code false} or the decision, for interrupts that resume with one)
-     * @param within   how long the desk has, capped by its {@code decide-within}; unset for the desk's own
+     * @param desk       the desk asked ({@code #name} or a full card id); empty: the caller answers
+     * @param onReject   {@code fail} (a rejection ends the run with {@code AgentFailed}) or {@code resume} (the run
+     *                   resumes with {@code false} or the decision, for interrupts that resume with one)
+     * @param within     how long the desk has, capped by its {@code decide-within}; unset for the desk's own
+     * @param answerFrom who may answer: {@code caller}, {@code desk}, or {@code either}; empty for the default
+     *                   ({@code desk} when a desk is named, else {@code caller})
      */
-    public record Interrupt(@DefaultValue("") String desk, @DefaultValue("fail") String onReject, Duration within) {
+    public record Interrupt(@DefaultValue("") String desk, @DefaultValue("fail") String onReject, Duration within,
+                            @DefaultValue("") String answerFrom) {
     }
 
     /**
