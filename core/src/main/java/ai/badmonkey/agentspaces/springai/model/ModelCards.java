@@ -19,6 +19,7 @@ import ai.badmonkey.agentspaces.agent.AgentSpaces;
 import ai.badmonkey.agentspaces.api.ad.ModelCard;
 import ai.badmonkey.agentspaces.api.spi.Authorizer;
 import ai.badmonkey.agentspaces.discovery.DiscoveryService;
+import ai.badmonkey.agentspaces.discovery.ModelCardPublisher;
 import ai.badmonkey.agentspaces.identity.AdvertisementSigner;
 import ai.badmonkey.agentspaces.springai.FleetContext;
 import org.springframework.context.SmartLifecycle;
@@ -80,6 +81,10 @@ public final class ModelCards {
         public static Details of(String... tasks) {
             return new Details(List.of(tasks), "", "", "", "", Map.of());
         }
+
+        ModelCardPublisher.Details neutral() {
+            return new ModelCardPublisher.Details(tasks, version, modality, licence, engine, provenance);
+        }
     }
 
     /**
@@ -106,6 +111,11 @@ public final class ModelCards {
      * @return the card, or empty when the group has no discovery to publish it in
      */
     public static Optional<ModelCard> publish(FleetContext fleet, String model, Details details, Duration ttl) {
+        return publish(fleet, model, details, ttl, null);
+    }
+
+    /** As {@link #publish(FleetContext, String, Details, Duration)}, issued at {@code issued} (null for now). */
+    static Optional<ModelCard> publish(FleetContext fleet, String model, Details details, Duration ttl, Instant issued) {
         Objects.requireNonNull(fleet, "fleet");
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(details, "details");
@@ -115,12 +125,9 @@ public final class ModelCards {
         if (discovery.isEmpty()) {
             return Optional.empty();
         }
-        Instant issued = group.clock() != null ? group.clock().instant() : Instant.now();
-        String id = "aspace://" + group.id().value() + "/model/" + model
-                + (details.version().isEmpty() ? "" : "@" + details.version()) + "/" + fleet.peerId().value();
-        ModelCard card = new ModelCard(id, fleet.peerId(), group.id(), issued, ttl, model, details.version(),
-                details.tasks(), details.modality(), Map.of(), details.licence(), details.provenance(), Map.of(),
-                Map.of(), Map.of(), details.engine(), List.of(fleet.peerId()));
+        Instant at = issued != null ? issued : group.clock() != null ? group.clock().instant() : Instant.now();
+        // one card shape for every framework (srad/springai-callback-updates.md SCU-C-02)
+        ModelCard card = ModelCardPublisher.card(group.id(), fleet.peerId(), model, details.neutral(), at, ttl);
         discovery.get().publish(new AdvertisementSigner().sign(card, fleet.identity()));
         return Optional.of(card);
     }
@@ -198,6 +205,8 @@ public final class ModelCards {
         private volatile ScheduledFuture<?> refresher;
         private volatile List<ModelCard> cards = List.of();
         private volatile boolean running;
+        /** The last issue time per card id, so a withdrawal and a rejoin order on the wire (SCU-C-01). */
+        private final Map<String, Instant> lastIssued = new java.util.concurrent.ConcurrentHashMap<>();
 
         /**
          * Creates a publisher for the given model names.
@@ -227,6 +236,7 @@ public final class ModelCards {
             if (running) {
                 return;
             }
+            running = true; // before the first publish: a refresh publishes only while running
             publishAllSafely();
             Duration period = ttl.dividedBy(3);
             if (period.compareTo(Duration.ofSeconds(1)) < 0) {
@@ -234,17 +244,58 @@ public final class ModelCards {
             }
             refresher = scheduler.scheduleWithFixedDelay(this::publishAllSafely,
                     Instant.now().plus(period), period);
-            running = true;
         }
 
+        /**
+         * Stops refreshing and withdraws the cards now (srad/springai-callback-updates.md SCU-C-03): a lifecycle stop is
+         * a leave, so readers drop this server within a gossip round instead of at the cards' TTL.
+         */
         @Override
         public synchronized void stop() {
+            withdraw();
+        }
+
+        /**
+         * Withdraws the cards now and stops refreshing them (SCU-C-01): each is issued again, later, serving no task and
+         * naming no server ({@link ModelCardPublisher#withdrawn}). {@link #start} rejoins.
+         *
+         * @return the withdrawn versions published
+         */
+        public synchronized List<ModelCard> withdraw() {
             running = false;
             ScheduledFuture<?> task = refresher;
             refresher = null;
             if (task != null) {
                 task.cancel(false);
             }
+            List<ModelCard> out = new ArrayList<>();
+            Optional<DiscoveryService> discovery;
+            try {
+                discovery = discovery(fleet.group());
+            } catch (RuntimeException e) {
+                discovery = Optional.empty();
+            }
+            if (discovery.isPresent()) {
+                for (ModelCard card : cards) {
+                    try {
+                        ModelCard gone = ModelCardPublisher.withdrawn(card, nextIssue(card.id()));
+                        discovery.get().publish(new AdvertisementSigner().sign(gone, fleet.identity()));
+                        out.add(gone);
+                    } catch (RuntimeException e) {
+                        LOG.log(System.Logger.Level.WARNING, "model-card withdrawal failed for '" + card.name()
+                                + "'; it lapses at its TTL", e);
+                    }
+                }
+            }
+            cards = List.of();
+            return out;
+        }
+
+        private Instant nextIssue(String id) {
+            Instant now = fleet.group().clock() != null ? fleet.group().clock().instant() : Instant.now();
+            Instant issued = ModelCardPublisher.after(lastIssued.get(id), now);
+            lastIssued.put(id, issued);
+            return issued;
         }
 
         @Override
@@ -263,7 +314,10 @@ public final class ModelCards {
             return ModelServer.PHASE;
         }
 
-        void publishAllSafely() {
+        synchronized void publishAllSafely() {
+            if (!running) {
+                return; // a refresh already under way when the cards were withdrawn publishes nothing
+            }
             if (discovery(fleet.group()).isEmpty()) {
                 if (!saidNoDiscovery) {
                     saidNoDiscovery = true;
@@ -275,7 +329,8 @@ public final class ModelCards {
             List<ModelCard> published = new ArrayList<>(models.size());
             for (String model : models) {
                 try {
-                    publish(fleet, model, details, ttl).ifPresent(published::add);
+                    String id = ModelCardPublisher.cardId(fleet.group().id(), model, details.version(), fleet.peerId());
+                    publish(fleet, model, details, ttl, nextIssue(id)).ifPresent(published::add);
                 } catch (RuntimeException e) {
                     LOG.log(System.Logger.Level.WARNING,
                             "model-card publish failed for '" + model + "'; will retry on next refresh", e);

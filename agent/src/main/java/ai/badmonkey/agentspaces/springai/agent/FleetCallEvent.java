@@ -35,6 +35,11 @@ public record FleetCallEvent(String path, Kind kind, String action, String agent
     public enum Kind {
         /** The input entry was written. */
         WRITTEN,
+        /**
+         * A step run again after a resume found an earlier attempt's call (srad/springai-callback-updates.md SCU-S-10):
+         * its result, used without calling again, or its input still pending, awaited instead of writing another.
+         */
+        REUSED,
         /** A worker claimed the input under a take lease. */
         CLAIMED,
         /** The worker's take lease lapsed and the input is on offer again. */

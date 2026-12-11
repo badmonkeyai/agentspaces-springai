@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Served agents and fleet agents across peers over TCP (srad/agentspaces-springai-agent.md SAA-S-03, S-05, C-01,
@@ -115,6 +116,119 @@ public class CrossPeerServedAgentTest {
         assertThat(desk.getDescription()).isEqualTo("Rebooks a disrupted trip"); // from the card
         assertThat(desk.result(new Disruption("T1", "storm")).output()).isEqualTo(new Option("T1", "rail for T1"));
         assertThat(desk.result(new Disruption("T2", "strike")).output()).isEqualTo(new Option("T2", "rail for T2"));
+    }
+
+    /**
+     * srad/springai-callback-updates.md SCU-C-04: a served agent that leaves finishes the run in hand, drops out of the
+     * caller's discovery within a gossip round (its card is withdrawn, not left to lapse), and serves again on rejoin.
+     */
+    @Test
+    @Timeout(120)
+    void aServedAgentThatLeavesFinishesItsRunDropsOutOfDiscoveryAndRejoins() throws Exception {
+        TcpFleet.Peer server = peer(0);
+        TcpFleet.Peer caller = peer(server.port());
+        FleetAgentServer agents = new FleetAgentServer(server.group());
+        java.util.concurrent.CountDownLatch slowRunStarted = new java.util.concurrent.CountDownLatch(1);
+        closing.add(agents.serve(agent("rail", d -> {
+            if (d.trip().equals("SLOW")) {
+                slowRunStarted.countDown();
+                try {
+                    Thread.sleep(800);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return d;
+        }), AgentServing.of("disruption-desk", Disruption.class, Option.class).withSpace("desk")));
+        FleetAgent<Disruption, Option> desk = deskAgent(caller, Duration.ofSeconds(30));
+        assertThat(desk.result(new Disruption("T1", "storm")).output()).isEqualTo(new Option("T1", "rail for T1"));
+
+        java.util.concurrent.atomic.AtomicReference<Option> slow = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread call = Thread.ofVirtual().start(() -> slow.set(desk.result(new Disruption("SLOW", "storm")).output()));
+        assertThat(slowRunStarted.await(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        long started = System.nanoTime();
+        assertThat(agents.leave("disruption-desk", Duration.ofSeconds(20))).as("the run in hand finished in the drain").isTrue();
+        call.join(Duration.ofSeconds(30));
+        assertThat(slow.get()).isEqualTo(new Option("SLOW", "rail for SLOW"));
+        assertThat(agents.isServing("disruption-desk")).isFalse();
+        assertThat(agents.leaves()).isEqualTo(1);
+
+        FleetAgents callerView = FleetAgents.over(caller.group(), caller.identity().peerId());
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        while (!callerView.producing(Option.class).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        System.out.println("SCU-C-04 leave (drain + withdrawal) reached the caller in " + (System.nanoTime() - started) / 1_000_000 + " ms");
+        assertThat(callerView.producing(Option.class)).as("the withdrawn card offers nothing to the caller").isEmpty();
+        assertThatThrownBy(() -> agents.rejoin("no-such-serving")).isInstanceOf(IllegalStateException.class);
+
+        started = System.nanoTime();
+        closing.add(agents.rejoin("disruption-desk"));
+        FleetAgent<Disruption, Option> again = deskAgent(caller, Duration.ofSeconds(30));
+        System.out.println("SCU-C-04 rejoin reached the caller in " + (System.nanoTime() - started) / 1_000_000 + " ms");
+        assertThat(again.result(new Disruption("T2", "strike")).output()).isEqualTo(new Option("T2", "rail for T2"));
+        assertThat(agents.isServing("disruption-desk")).isTrue();
+        assertThat(agents.rejoins()).isEqualTo(1);
+        assertThatThrownBy(() -> agents.rejoin("disruption-desk")).as("still serving").isInstanceOf(IllegalStateException.class);
+    }
+
+    /**
+     * srad/springai-callback-updates.md SCU-S-10: a step run again after a resume (attempt 2, same run and path, as a
+     * re-run parallel node's branches are) uses the result its first attempt already received, so the remote agent is
+     * not paid for twice.
+     */
+    @Test
+    @Timeout(120)
+    void aStepRunAgainAfterAResumeUsesTheEarlierAttemptsResult() throws Exception {
+        TcpFleet.Peer server = peer(0);
+        TcpFleet.Peer caller = peer(server.port());
+        AtomicInteger railRuns = new AtomicInteger();
+        closing.add(new FleetAgentServer(server.group()).serve(agent("rail", d -> {
+            railRuns.incrementAndGet();
+            return d;
+        }), AgentServing.of("disruption-desk", Disruption.class, Option.class).withSpace("desk")));
+        FleetAgent<Disruption, Option> rail = deskAgent(caller, Duration.ofSeconds(30));
+
+        AtomicInteger attempt = new AtomicInteger(1);
+        java.util.List<FleetCallEvent.Kind> calls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        org.springframework.ai.agent.Feature attempts = pipeline -> pipeline.installHook(new org.springframework.ai.agent.RunHook() {
+            @Override
+            public void onRunStart(org.springframework.ai.agent.ExecutionContext context) {
+                context.setAttribute(FleetAgent.ATTEMPT, attempt.get()); // what a served run's resume sets
+            }
+        });
+        Graph<Disruption, Option> graph = Graph.builder().inputType(Disruption.class).outputType(Option.class)
+                .build(g -> {
+                    Node<Disruption, Option> ask = org.springframework.ai.agent.graph.builtins.AgentNodes.subAgent("rail", rail);
+                    g.edge(g.start, ask);
+                    g.edge(ask, g.end);
+                });
+        Agent<Disruption, Option> outer = GraphAgent.builder(graph).name("outer").enable(attempts)
+                .enable(pipeline -> pipeline.installListener(org.springframework.ai.agent.AgentListener.of(FleetCallEvent.class,
+                        e -> calls.add(e.kind()))))
+                .build();
+        org.springframework.ai.agent.RunIdentification run = new org.springframework.ai.agent.RunIdentification("s-1", "run-reuse");
+
+        assertThat(outer.result(new Disruption("T7", "storm"), run).output()).isEqualTo(new Option("T7", "rail for T7"));
+        assertThat(railRuns).hasValue(1);
+        assertThat(calls).contains(FleetCallEvent.Kind.WRITTEN).doesNotContain(FleetCallEvent.Kind.REUSED);
+
+        calls.clear();
+        attempt.set(2);
+        assertThat(outer.result(new Disruption("T7", "storm"), run).output()).isEqualTo(new Option("T7", "rail for T7"));
+        assertThat(railRuns).as("the second attempt used the first attempt's result").hasValue(1);
+        assertThat(calls).contains(FleetCallEvent.Kind.REUSED).doesNotContain(FleetCallEvent.Kind.WRITTEN);
+
+        // review finding 6: the same step with another input (a loop that drafts again) calls the agent again
+        calls.clear();
+        assertThat(outer.result(new Disruption("T9", "flood"), run).output()).isEqualTo(new Option("T9", "rail for T9"));
+        assertThat(railRuns).as("another input: no reuse").hasValue(2);
+        assertThat(calls).contains(FleetCallEvent.Kind.WRITTEN).doesNotContain(FleetCallEvent.Kind.REUSED);
+
+        // another run's step is not this run's: it calls the agent
+        assertThat(outer.result(new Disruption("T8", "storm"), new org.springframework.ai.agent.RunIdentification("s-1", "other"))
+                .output()).isEqualTo(new Option("T8", "rail for T8"));
+        assertThat(railRuns).hasValue(3);
     }
 
     @Test

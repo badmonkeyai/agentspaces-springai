@@ -42,7 +42,7 @@ import org.springframework.context.annotation.Bean;
 @ConditionalOnClass(Agent.class)
 @ConditionalOnProperty(prefix = "agentspaces.springai.agent", name = "enabled", havingValue = "true",
         matchIfMissing = true)
-@EnableConfigurationProperties(SpringAiAgentProperties.class)
+@EnableConfigurationProperties({SpringAiAgentProperties.class, FleetRulesProperties.class})
 public class SpringAiAgentAutoConfiguration {
 
     @Bean
@@ -61,10 +61,21 @@ public class SpringAiAgentAutoConfiguration {
     @ConditionalOnBean(FleetContext.class)
     public FleetAgentServer fleetAgentServer(FleetContext fleet, SpringAiAgentProperties properties,
                                              ObjectProvider<org.springframework.ai.session.SessionService> sessions,
-                                             org.springframework.core.env.Environment environment) {
+                                             org.springframework.core.env.Environment environment,
+                                             ObjectProvider<ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails> guardrails,
+                                             ObjectProvider<ai.badmonkey.agentspaces.springai.autoconfigure.FleetGuardrailProperties> guardrailProperties,
+                                             ObjectProvider<ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature> rules) {
         SpringAiAgentProperties.Checkpoint c = properties.checkpoint();
         FleetAgentServer server = new FleetAgentServer(fleet.group()).checkpoints(new CheckpointSettings(c.space(),
                 c.lease(), c.interruptedLease(), c.maxBytes().toBytes(), c.incompatibleAttempts(), c.loadTimeout()));
+        // SCU-S-01, S-04: the fleet's guardrails and rules on every served agent's model and tool calls, when on
+        guardrails.ifUnique(g -> {
+            var p = guardrailProperties.getIfAvailable();
+            var feature = new ai.badmonkey.agentspaces.springai.agent.FleetGuardrailFeature(g,
+                    p == null || p.screenToolResults(), p != null && p.screenReplies());
+            server.feature(() -> feature);
+        });
+        rules.ifUnique(feature -> server.feature(() -> feature));
         // Session memory (agentspaces.springai.memory.enabled) reaches served agents with session=entry (SAA-M-04).
         boolean feature = org.springframework.util.ClassUtils.isPresent(
                 "org.springframework.ai.agent.session.SessionFeature", getClass().getClassLoader());
@@ -100,6 +111,15 @@ public class SpringAiAgentAutoConfiguration {
                                      SpringAiAgentProperties properties,
                                      ObjectProvider<AgentSpacesProperties> starter) {
         return new ServedAgents(context, fleet, server, properties, starter.getIfAvailable());
+    }
+
+    /** SCU-S-04, S-07: the fleet's rules on served agents' tool calls, when {@code agentspaces.springai.rules.tool-check}. */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnBean(FleetContext.class)
+    @ConditionalOnProperty(prefix = "agentspaces.springai.rules", name = "tool-check", havingValue = "true")
+    public ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature fleetRulesFeature(FleetContext fleet) {
+        return ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature.over(() -> fleet.group().binder().constraintGate());
     }
 
     @Bean
@@ -172,6 +192,68 @@ public class SpringAiAgentAutoConfiguration {
                 counter(registry, server, "agentspaces.agent.checkpoint.late",
                         "answers left to lapse because the run's checkpoint had not arrived",
                         s -> s.lateCheckpoints());
+                // SCU-C-05: leaves and rejoins of served agents
+                io.micrometer.core.instrument.FunctionCounter.builder("agentspaces.agent.leaves", server, FleetAgentServer::leaves)
+                        .description("served agents taken out of the fleet").register(registry);
+                io.micrometer.core.instrument.FunctionCounter.builder("agentspaces.agent.rejoins", server, FleetAgentServer::rejoins)
+                        .description("served agents brought back").register(registry);
+            };
+        }
+
+        /** SCU-S-08, R-06: guardrail outcomes, rule checks on tool calls, and the rule gate's refusals, as meters. */
+        @Bean
+        public org.springframework.beans.factory.SmartInitializingSingleton policyMeters(
+                org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> registries,
+                org.springframework.beans.factory.ObjectProvider<ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails> guardrails,
+                org.springframework.beans.factory.ObjectProvider<ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature> rules) {
+            return () -> {
+                io.micrometer.core.instrument.MeterRegistry registry = registries.getIfUnique();
+                if (registry == null) {
+                    return;
+                }
+                guardrails.ifUnique(g -> {
+                    for (String subject : java.util.List.of(ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails.PROMPT,
+                            ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails.TOOL_RESULT,
+                            ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails.REPLY)) {
+                        for (String action : java.util.List.of("pass", "redact", "refuse", "quarantine")) {
+                            io.micrometer.core.instrument.FunctionCounter.builder("agentspaces.agent.guardrail", g,
+                                            x -> x.outcomes().getOrDefault(subject + "/" + action, 0L))
+                                    .tag("subject", subject).tag("action", action)
+                                    .description("texts screened by the fleet's guardrails, by outcome").register(registry);
+                        }
+                    }
+                });
+                rules.ifUnique(r -> {
+                    io.micrometer.core.instrument.FunctionCounter.builder("agentspaces.agent.rules.tool.checks", r,
+                            ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature::checked)
+                            .description("tool calls dry-checked against the rules").register(registry);
+                    for (String kind : java.util.List.of("rule", "approval-required", "approval-mismatch", "approval-used",
+                            "rule-book-missing", "rule-error")) {
+                        io.micrometer.core.instrument.FunctionCounter.builder("agentspaces.agent.rules.tool.refused", r,
+                                        x -> x.refused().getOrDefault(kind, 0L))
+                                .tag("kind", kind).description("tool calls the rules refused before they ran").register(registry);
+                    }
+                });
+            };
+        }
+
+        /**
+         * SCU-R-06: the rule gate's refusals by book and kind. The starter attaches gates when the lifecycle starts, after
+         * singletons are made, so this listens for the started application.
+         */
+        @Bean
+        public org.springframework.context.ApplicationListener<org.springframework.boot.context.event.ApplicationStartedEvent> ruleGateMeters(
+                org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> registries,
+                org.springframework.beans.factory.ObjectProvider<ai.badmonkey.agentspaces.spring.ConstraintGates> gates,
+                org.springframework.beans.factory.ObjectProvider<FleetContext> fleets) {
+            return event -> {
+                io.micrometer.core.instrument.MeterRegistry registry = registries.getIfUnique();
+                FleetContext fleet = fleets.getIfUnique();
+                ai.badmonkey.agentspaces.spring.ConstraintGates g = gates.getIfUnique();
+                if (registry != null && fleet != null && g != null && g.gate(fleet.groupName()) != null) {
+                    g.gate(fleet.groupName()).onRefusal((book, d) -> registry.counter("agentspaces.rules.refusals",
+                            "book", book, "kind", d.kind()).increment());
+                }
             };
         }
 

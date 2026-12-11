@@ -74,7 +74,7 @@ public final class FleetAgentServer {
     public static final String FRAMEWORK = "framework";
     /** Tags an input may carry that its result carries back. */
     public static final List<String> REPLY_TAGS = List.of(FleetAgent.REPLY_TAG, "aspace.session", "a2a.task",
-            FleetAgent.CORRELATION_TAG, "a2a.caller", FleetAgent.CALLER_PEER_TAG);
+            FleetAgent.CORRELATION_TAG, "a2a.caller", FleetAgent.CALLER_PEER_TAG, FleetAgent.INPUT_TAG);
 
     private static final System.Logger LOG = System.getLogger(FleetAgentServer.class.getName());
     private static final ThreadLocal<Integer> ATTEMPT = new ThreadLocal<>();
@@ -139,6 +139,87 @@ public final class FleetAgentServer {
                         long checkpointWrites, long checkpointBytes, long untrustedCheckpoints, long interrupts,
                         long answers, long forgedDecisions, long refusedAnswers, long lateCheckpoints,
                         long refusedCancels, long unavailableCheckpoints) {
+    }
+
+    /** What {@link #serve} bound, so {@link #leave} and {@link #rejoin} can end and redo it. */
+    private record Served(Agent<?, ?> agent, AgentServing serving, AgentBinder.Bound bound, Thread resumer) {
+    }
+
+    private final Map<String, Served> served = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong leaves = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong rejoins = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Takes a served agent out of the fleet (srad/springai-callback-updates.md SCU-C-04): stops taking new runs, waits up
+     * to {@code drain} for the runs in hand to finish with their takes renewed, then ends the binding and withdraws the
+     * agent's card now, so callers stop finding it within a gossip round. A run still going after {@code drain} is
+     * interrupted; its take lapses and another replica resumes it from its last checkpoint. The peer stays a member.
+     *
+     * @param serving the serving's name
+     * @param drain   how long the runs in hand may take
+     * @return whether every run finished within {@code drain}; false too when nothing by that name is served
+     */
+    public boolean leave(String serving, java.time.Duration drain) {
+        Served s = served.get(serving);
+        if (s == null || !s.bound().isRunning()) {
+            return false;
+        }
+        long started = System.nanoTime();
+        boolean done = s.bound().drain(drain);
+        // a resumed run is the serving's work too: its loop stops taking answers with the binding and is waited for
+        // within the same drain (review finding 7)
+        if (s.resumer() != null) {
+            long left = (drain == null ? 0 : drain.toNanos()) - (System.nanoTime() - started);
+            try {
+                if (left > 0) {
+                    s.resumer().join(java.time.Duration.ofNanos(left));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            done &= !s.resumer().isAlive();
+        }
+        group.binder().withdraw(s.bound());
+        leaves.incrementAndGet();
+        LOG.log(System.Logger.Level.INFO, "Spring AI Agent '" + serving + "' left the fleet"
+                + (done ? "" : "; runs still going after " + drain + " lapse to another replica"));
+        return done;
+    }
+
+    /**
+     * Serves an agent again after {@link #leave}: binds it as {@link #serve} did, which publishes a newer card that
+     * supersedes the withdrawal.
+     *
+     * @param serving the serving's name
+     * @return the new binding
+     * @throws IllegalStateException when nothing by that name was served, or it is still serving
+     */
+    public AgentBinder.Bound rejoin(String serving) {
+        Served s = served.get(serving);
+        if (s == null) {
+            throw new IllegalStateException("no Spring AI Agent '" + serving + "' was served here");
+        }
+        if (s.bound().isRunning()) {
+            throw new IllegalStateException("Spring AI Agent '" + serving + "' is still serving");
+        }
+        AgentBinder.Bound bound = serve(s.agent(), s.serving());
+        rejoins.incrementAndGet();
+        return bound;
+    }
+
+    /** Whether the serving takes runs now. */
+    public boolean isServing(String serving) {
+        Served s = served.get(serving);
+        return s != null && s.bound().isAccepting();
+    }
+
+    /** How many leaves and rejoins this server made (SCU-C-05). */
+    public long leaves() {
+        return leaves.get();
+    }
+
+    public long rejoins() {
+        return rejoins.get();
     }
 
     /** A snapshot of the counters. */
@@ -219,10 +300,12 @@ public final class FleetAgentServer {
     public <I, O> AgentBinder.Bound serve(Agent<I, O> agent, AgentServing serving) {
         AgentBinder.Bound bound = group.bindTakes(takesFor(agent, serving));
         Serving<?, ?> parts = servings.get(serving.name());
+        Thread resumer = null;
         if (parts != null && parts.store() != null) {
             parts.bridge().start(bound::isRunning);
-            Thread.ofVirtual().name("agent-resume-" + serving.name()).start(() -> resumeLoop(parts, bound));
+            resumer = Thread.ofVirtual().name("agent-resume-" + serving.name()).start(() -> resumeLoop(parts, bound));
         }
+        served.put(serving.name(), new Served(agent, serving, bound, resumer));
         if (parts != null) {
             watchCancels(parts, bound); // a running run is cancelled with or without checkpoints (SAA-A-06, C-04)
         }
@@ -428,13 +511,13 @@ public final class FleetAgentServer {
         ai.badmonkey.agentspaces.api.space.Lease lease =
                 ai.badmonkey.agentspaces.api.space.Lease.of(parts.serving().lease());
         try {
-            while (bound.isRunning()) {
+            while (bound.isAccepting()) {
                 Optional<ai.badmonkey.agentspaces.api.space.TakenEntry<AgentResume>> taken;
                 Map<ai.badmonkey.agentspaces.api.entry.EntryId, AgentId> writers = new java.util.HashMap<>();
                 try {
                     // Wait without taking, note who wrote each answer (a taken entry no longer shows its writer),
                     // then take: an answer is checked against its run's caller (SAA-Q-SEC).
-                    if (parts.space().read(resumes, java.time.Duration.ofSeconds(1)).isEmpty() || !bound.isRunning()) {
+                    if (parts.space().read(resumes, java.time.Duration.ofSeconds(1)).isEmpty() || !bound.isAccepting()) {
                         continue;
                     }
                     for (Space.Entry<AgentResume> e : parts.space().readAllEntries(resumes, 64)) {
@@ -547,9 +630,15 @@ public final class FleetAgentServer {
         String sessionId = interrupt.get().sessionId().isEmpty() ? runId : interrupt.get().sessionId();
         RunIdentification id = new RunIdentification(sessionId, runId);
         String failure = taken.tags() == null ? null : taken.tags().get(InterruptBridge.FAILURE_TAG);
+        // a rule's approval is the desk's alone, whatever answer-from says (SCU-S-06, review finding 10)
         boolean deskOnly = !interrupt.get().askId().isEmpty()
-                && (failure != null || !serving.answerFrom().equals("either"));
-        if (deskOnly && !resume.decisionRef().equals(interrupt.get().askId())) {
+                && (failure != null || !serving.answerFrom().equals("either")
+                || InterruptBridge.RULE_APPROVAL.equals(interrupt.get().shape()));
+        // the desk's decision is carried by a replica's bridge: a resume naming the ask's id from anyone else (the
+        // caller can read the id off the interrupt) is not the desk's (found by the 2026-12-10 review of
+        // srad/springai-callback-updates.md; the hole predates it)
+        boolean fromBridge = writer != null && trustedWriters(serving.name()).test(writer);
+        if (deskOnly && (!resume.decisionRef().equals(interrupt.get().askId()) || !fromBridge)) {
             // only the desk's decision, carried by a replica's bridge under the ask's id, answers this run
             refusedAnswers.incrementAndGet();
             putBack.run();

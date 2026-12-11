@@ -10,3 +10,4 @@ ai.badmonkey.agentspaces.springai.autoconfigure.FleetEmbeddingAutoConfiguration
 ai.badmonkey.agentspaces.springai.autoconfigure.FleetUsageAutoConfiguration
 ai.badmonkey.agentspaces.springai.autoconfigure.FleetMcpAutoConfiguration
 ai.badmonkey.agentspaces.springai.autoconfigure.FleetVectorStoreAutoConfiguration
+ai.badmonkey.agentspaces.springai.autoconfigure.FleetGuardrailAutoConfiguration

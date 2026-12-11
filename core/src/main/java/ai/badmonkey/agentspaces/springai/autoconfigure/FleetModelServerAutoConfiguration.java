@@ -142,11 +142,15 @@ public class FleetModelServerAutoConfiguration {
     @ConditionalOnProperty(prefix = "agentspaces.springai.model-server.card", name = "publish", havingValue = "true")
     public ModelCards.Publisher modelCardPublisher(FleetContext fleet, ModelCatalog catalog,
                                                    FleetTaskScheduler scheduler,
-                                                   AgentSpacesSpringAiProperties properties) {
+                                                   AgentSpacesSpringAiProperties properties,
+                                                   org.springframework.beans.factory.ObjectProvider<ModelServer> servers) {
         AgentSpacesSpringAiProperties.Card card = properties.modelServer().card();
-        return new ModelCards.Publisher(fleet, catalog.models(),
+        ModelCards.Publisher publisher = new ModelCards.Publisher(fleet, catalog.models(),
                 new ModelCards.Details(card.tasks(), card.version(), card.modality(), card.licence(), card.engine(),
                         Map.of("upstream", "agentspaces-springai ModelServer")),
                 card.ttl(), scheduler.scheduler());
+        // the server's leave withdraws these cards and its rejoin publishes them (srad/springai-callback-updates.md SCU-C-02)
+        servers.ifAvailable(server -> server.cards(publisher));
+        return publisher;
     }
 }

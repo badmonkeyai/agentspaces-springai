@@ -22,7 +22,7 @@
   <parent>
     <groupId>ai.badmonkey.agentspaces</groupId>
     <artifactId>agentspaces-springai-parent</artifactId>
-    <version>0.8.0-SNAPSHOT</version>
+    <version>0.8.0</version>
   </parent>
 
   <artifactId>agentspaces-springai</artifactId>
@@ -114,6 +114,11 @@
     <dependency>
       <groupId>ai.badmonkey.agentspaces</groupId>
       <artifactId>agentspaces-connect-core</artifactId>
+    </dependency>
+    <!-- srad/springai-callback-updates.md SCU-S-01 to S-03: guardrails on prompts, tool results and replies -->
+    <dependency>
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-guardrail</artifactId>
     </dependency>
     <dependency>
       <groupId>ai.badmonkey.agentspaces</groupId>

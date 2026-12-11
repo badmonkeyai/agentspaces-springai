@@ -78,6 +78,11 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
     public static final String REPLY_TAG = "aspace.reply";
     /** The tag that names a call's run, step and attempt, so a worker can recognise a repeat after resume. */
     public static final String CORRELATION_TAG = "aspace.correlation";
+    /**
+     * The hash of a call's input, which its result carries back, so a step run again reuses a result only for the same
+     * input (srad/springai-callback-updates.md SCU-S-10, review finding 6).
+     */
+    public static final String INPUT_TAG = "aspace.input";
     /** Which start of a served run is under way: 1, then one more per resume; set by {@link FleetAgentServer}. */
     public static final org.springframework.ai.agent.AttributeKey<Integer> ATTEMPT =
             org.springframework.ai.agent.AttributeKey.of(FleetAgent.class.getName() + ".attempt", Integer.class);
@@ -185,10 +190,87 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
             tags.put(CALLER_PEER_TAG, callerPeer);
         }
         tags.put(CORRELATION_TAG, correlationKey(context));
+        String inputHash = inputHash(input);
+        tags.put(INPUT_TAG, inputHash);
         if (session != null) {
             tags.put(SESSION_TAG, session);
         }
+        Integer attempt = context.getAttribute(ATTEMPT);
+        if (attempt != null && attempt > 1) {
+            // SCU-S-10: a step run again after a resume (a whole parallel node re-runs) pays only for calls that never
+            // finished: an earlier attempt's result is used, and its input still pending is awaited, not written again
+            Optional<O> earlier = earlierResult(target, context, inputHash);
+            if (earlier.isPresent()) {
+                publish(context, FleetCallEvent.Kind.REUSED, target.agent(), "", "result of an earlier attempt");
+                return earlier.get();
+            }
+            Optional<String> pending = earlierReply(target, context, input, inputHash);
+            if (pending.isPresent()) {
+                tags.put(REPLY_TAG, pending.get());
+                publish(context, FleetCallEvent.Kind.REUSED, target.agent(), "", "input of an earlier attempt, still pending");
+                // no input for the fallback correlation: only a result under that attempt's reply tag answers it
+                return await(target, null, null, tags, pending.get(), context);
+            }
+        }
         return await(target, input, input, tags, reply, context);
+    }
+
+    /** The SHA-256 of the input's JSON, hex: what {@link #INPUT_TAG} carries. */
+    static String inputHash(Object input) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(InterruptBridge.json(input).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(d);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** {@code <runId>/<path>/}: what every attempt of this step's call shares. */
+    private static String stepOf(ExecutionContext context) {
+        return context.getRunId().runId() + "/" + context.getPath() + "/";
+    }
+
+    /**
+     * A result an earlier attempt of this step received for the same input, written by a peer serving the agent
+     * (SCU-S-10). With no known serving peer nothing is reused: a result any member could have written is not trusted.
+     */
+    private Optional<O> earlierResult(FleetTarget target, ExecutionContext context, String inputHash) {
+        String step = stepOf(context);
+        String now = correlationKey(context);
+        if (target.issuerPeers().isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            for (Space.Entry<O> entry : target.resultSpace().readAllEntries(Template.of(outputType), 1_000)) {
+                Map<String, String> t = entry.tags() == null ? Map.of() : entry.tags();
+                String key = t.getOrDefault(CORRELATION_TAG, "");
+                if (key.startsWith(step) && !key.equals(now) && inputHash.equals(t.get(INPUT_TAG))
+                        && entry.issuer() != null && target.issuerPeers().contains(entry.issuer().peer().value())) {
+                    return Optional.of(entry.value());
+                }
+            }
+        } catch (UnsupportedOperationException e) {
+            // a space without entry reads: call again
+        }
+        return Optional.empty();
+    }
+
+    /** The reply tag of an earlier attempt's input still in the task space, offered or held (SCU-S-10). */
+    private Optional<String> earlierReply(FleetTarget target, ExecutionContext context, I input, String inputHash) {
+        String step = stepOf(context);
+        try {
+            for (Space.Entry<?> entry : target.taskSpace().readAllEntries(Template.of(target.inputType()), 1_000)) {
+                Map<String, String> t = entry.tags();
+                if (t != null && t.getOrDefault(CORRELATION_TAG, "").startsWith(step) && t.containsKey(REPLY_TAG)
+                        && (inputHash.equals(t.get(INPUT_TAG)) || java.util.Objects.equals(entry.value(), input))) {
+                    return Optional.of(t.get(REPLY_TAG));
+                }
+            }
+        } catch (UnsupportedOperationException e) {
+            // a space without entry reads: write again
+        }
+        return Optional.empty();
     }
 
     /**
@@ -226,7 +308,8 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
     private O await(FleetTarget target, Object toWrite, I input, Map<String, String> tags, String reply,
                     ExecutionContext context) {
         Template<O> results = Template.of(outputType);
-        Set<EntryId> before = entryIds(target.resultSpace(), results);
+        // awaiting an earlier attempt's input (SCU-S-10), its result may already be here: the reply tag alone names it
+        Set<EntryId> before = toWrite == null ? Set.of() : entryIds(target.resultSpace(), results);
         AtomicReference<O> answer = new AtomicReference<>();
         AtomicReference<AgentFailed> failure = new AtomicReference<>();
         ChangeSignal arrived = new ChangeSignal(TimeSource.system());
@@ -257,9 +340,14 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         }, Lease.of(timeout.plusMinutes(1)));
         EntryHandle written = null;
         try {
-            written = target.taskSpace().write(toWrite, writeLease, tags);
-            String entryId = written.entryId().toString();
-            publish(context, FleetCallEvent.Kind.WRITTEN, target.agent(), entryId, "");
+            String entryId;
+            if (toWrite != null) {
+                written = target.taskSpace().write(toWrite, writeLease, tags);
+                entryId = written.entryId().toString();
+                publish(context, FleetCallEvent.Kind.WRITTEN, target.agent(), entryId, "");
+            } else {
+                entryId = ""; // awaiting an earlier attempt's input (SCU-S-10): nothing written here
+            }
             long deadline = TimeSource.system().monoNanos() + timeout.toNanos();
             long backoffMillis = 100;
             boolean deskWait = false;
@@ -317,7 +405,9 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
                 return last;
             }
             publish(context, FleetCallEvent.Kind.TIMED_OUT, target.agent(), entryId, timeout.toString());
-            withdrawIfOffered(target, written, reply, context, entryId);
+            if (written != null) {
+                withdrawIfOffered(target, written, reply, context, entryId);
+            }
             throw new FleetCallException("no " + outputType.getSimpleName() + " from '" + target.agent()
                     + "' for entry " + entryId + " within " + timeout + " (action '" + actionName + "')");
         } catch (InterruptedException e) {

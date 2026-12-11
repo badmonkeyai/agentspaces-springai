@@ -126,6 +126,55 @@ class FleetChatModelLocalTest {
         assertThat(space.read(Template.of(ModelRequest.class))).as("a stopped server takes nothing").isPresent();
     }
 
+    /**
+     * srad/springai-callback-updates.md SCU-C-02: a server that leaves finishes the call in hand within the drain, takes
+     * nothing new while out, and takes again after a rejoin; the peer never left the group.
+     */
+    @Test
+    @Timeout(40)
+    void aLeavingServerFinishesTheCallInHandTakesNothingNewAndRejoins() throws Exception {
+        java.util.concurrent.CountDownLatch inCall = new java.util.concurrent.CountDownLatch(1);
+        org.springframework.ai.chat.model.ChatModel slow = new org.springframework.ai.chat.model.ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                inCall.countDown();
+                sleep(800);
+                return new ChatResponse(List.of(new Generation(new AssistantMessage("slow"))));
+            }
+        };
+        ModelServer server = new ModelServer(space, ModelCatalog.of(List.of("m1"), Map.of("provider", slow), Map.of()),
+                ModelRequestRouter.byModel(), StreamChunkingPolicy.of(Duration.ofMillis(20), 1), scheduler,
+                "peer:server", new ModelServer.Settings(Duration.ofSeconds(30), Duration.ofMinutes(1), Duration.ofMinutes(1), 1));
+        server.start();
+        try {
+            java.util.concurrent.CompletableFuture<ChatResponse> call = java.util.concurrent.CompletableFuture
+                    .supplyAsync(() -> model(ObservationRegistry.NOOP).call(new Prompt("hello")));
+            assertThat(inCall.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            long started = System.nanoTime();
+            assertThat(server.leave(Duration.ofSeconds(10))).as("the call in hand finished inside the drain").isTrue();
+            System.out.println("SCU-C-02 leave drained the call in hand in " + (System.nanoTime() - started) / 1_000_000 + " ms");
+            assertThat(call.get(10, java.util.concurrent.TimeUnit.SECONDS).getResult().getOutput().getText()).isEqualTo("slow");
+            assertThat(server.isAccepting()).isFalse();
+            assertThat(server.leaves()).isEqualTo(1);
+
+            space.write(new ModelRequest("while-out", "m1", List.of(), null, List.of(), false, "peer:caller"),
+                    Lease.of(Duration.ofMinutes(1)));
+            sleep(1500);
+            assertThat(space.read(Template.of(ModelRequest.class))).as("a server that left takes nothing").isPresent();
+
+            server.rejoin();
+            assertThat(server.isAccepting()).isTrue();
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (space.read(Template.of(ModelRequest.class)).isPresent() && System.nanoTime() < deadline) {
+                sleep(50);
+            }
+            assertThat(space.read(Template.of(ModelRequest.class))).as("the rejoined server takes the waiting request").isEmpty();
+            assertThat(server.rejoins()).isEqualTo(1);
+        } finally {
+            server.stop();
+        }
+    }
+
     @Test
     @Timeout(20)
     void chunksWrittenOutOfOrderStreamInOrderAndComplete() {

@@ -83,6 +83,63 @@ class ModelCardsTest {
         }
     }
 
+    /**
+     * srad/springai-callback-updates.md SCU-C-01, C-03: a withdrawal is a newer card serving nothing, so another member
+     * stops finding the server within a gossip round, not at the old card's 15-minute TTL; a rejoin supersedes it; a
+     * lifecycle stop withdraws. The times are measurements, printed, with a liveness bound far above them.
+     */
+    @Test
+    void aWithdrawnCardLeavesEveryReaderAndARejoinBringsItBack() throws Exception {
+        int portA = freePort();
+        int portB = freePort();
+        FleetTaskScheduler scheduler = new FleetTaskScheduler(null);
+        try (TestPeer a = TestPeer.start("model-cards-leave", "g", portA, 0, "model-requests");
+             TestPeer b = TestPeer.start("model-cards-leave", "g", portB, portA, "model-requests");
+             AgentSpaces spacesA = new AgentSpaces(a.identity, InstantSource.system());
+             AgentSpaces spacesB = new AgentSpaces(b.identity, InstantSource.system())) {
+            spacesA.register("g", a.runtime.id(), a.runtime, a.discovery);
+            spacesB.register("g", b.runtime.id(), b.runtime, b.discovery);
+            Authorizer authorizer = (p, op, scope) -> op == Authorizer.Operation.MODEL_SERVE && p.equals(a.identity.peerId());
+            FleetContext fleetA = new FleetContext(spacesA, "g", a.identity, authorizer);
+            FleetContext fleetB = new FleetContext(spacesB, "g", b.identity, authorizer);
+            try (ModelCards.Publisher publisher = new ModelCards.Publisher(fleetA, List.of("desk-model"),
+                    ModelCards.Details.of("chat"), Duration.ofMinutes(15), scheduler.scheduler())) {
+                publisher.start();
+                assertThat(ModelCards.resolve(fleetB, "chat", Duration.ofSeconds(60)).name()).isEqualTo("desk-model");
+
+                ModelCard live = publisher.cards().get(0);
+                long started = System.nanoTime();
+                List<ModelCard> gone = publisher.withdraw();
+                assertThat(gone).singleElement().satisfies(c -> {
+                    assertThat(ai.badmonkey.agentspaces.discovery.ModelCardPublisher.isWithdrawn(c)).isTrue();
+                    assertThat(c.id()).isEqualTo(live.id());
+                    assertThat(c.issued()).as("strictly newer, so it supersedes").isAfter(live.issued());
+                });
+                assertThat(publisher.isRunning()).isFalse();
+                assertThat(ModelCards.find(fleetA, "chat")).as("the publisher's own peer drops it at once").isEmpty();
+                long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+                while (ModelCards.find(fleetB, "chat").isPresent() && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                }
+                long withdrawnMillis = (System.nanoTime() - started) / 1_000_000;
+                System.out.println("SCU-C-01 withdrawal reached the other member in " + withdrawnMillis + " ms");
+                assertThat(ModelCards.find(fleetB, "chat")).as("the other member drops it long before the TTL").isEmpty();
+                assertThat(b.discovery.find(ModelCard.class, c -> c.name().equals("desk-model")))
+                        .allSatisfy(c -> assertThat(ai.badmonkey.agentspaces.discovery.ModelCardPublisher.isWithdrawn(c)).isTrue());
+
+                started = System.nanoTime();
+                publisher.start();
+                assertThat(ModelCards.resolve(fleetB, "chat", Duration.ofSeconds(60)).name()).isEqualTo("desk-model");
+                System.out.println("SCU-C-01 rejoin reached the other member in " + (System.nanoTime() - started) / 1_000_000 + " ms");
+
+                publisher.stop();
+                assertThat(ModelCards.find(fleetA, "chat")).as("a lifecycle stop withdraws (SCU-C-03)").isEmpty();
+            }
+        } finally {
+            scheduler.destroy();
+        }
+    }
+
     @Test
     void rejectsAuthorizedIssuerNamingOnlyUnauthorizedServers() throws Exception {
         PeerId untrustedServer = PeerIdentity.generate().peerId();

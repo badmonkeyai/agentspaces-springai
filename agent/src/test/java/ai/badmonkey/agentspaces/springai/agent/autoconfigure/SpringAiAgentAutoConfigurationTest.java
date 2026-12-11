@@ -160,6 +160,28 @@ class SpringAiAgentAutoConfigurationTest {
                 });
     }
 
+    /** SCU-S-04, S-07, S-08: the rules feature by property, and the policy hooks' counters as meters. */
+    @Test
+    void theRulesFeatureComesByPropertyAndThePolicyCountersAreMeters() {
+        runner.withBean(FleetContext.class, () -> fleet)
+                .withBean(io.micrometer.core.instrument.MeterRegistry.class,
+                        io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
+                .withBean(ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails.class,
+                        () -> ai.badmonkey.agentspaces.springai.guardrail.FleetGuardrails.builtin("prompt-injection"))
+                .withPropertyValues("agentspaces.springai.rules.tool-check=true")
+                .run(context -> {
+                    assertThat(context).hasNotFailed().hasSingleBean(ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature.class);
+                    var meters = context.getBean(io.micrometer.core.instrument.MeterRegistry.class);
+                    assertThat(meters.find("agentspaces.agent.guardrail").tag("subject", "prompt").tag("action", "refuse")
+                            .functionCounter()).isNotNull();
+                    assertThat(meters.find("agentspaces.agent.rules.tool.refused").tag("kind", "approval-mismatch")
+                            .functionCounter()).isNotNull();
+                    assertThat(meters.find("agentspaces.agent.leaves").functionCounter()).isNotNull();
+                });
+        runner.withBean(FleetContext.class, () -> fleet).run(context ->
+                assertThat(context).doesNotHaveBean(ai.badmonkey.agentspaces.springai.agent.FleetRulesFeature.class));
+    }
+
     /** The warnings {@code SpringAiAgentAutoConfiguration} logs while {@code body} runs. */
     private static List<String> warningsDuring(Runnable body) {
         List<String> warnings = new java.util.concurrent.CopyOnWriteArrayList<>();

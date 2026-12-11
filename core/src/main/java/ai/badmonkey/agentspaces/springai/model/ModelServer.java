@@ -163,6 +163,94 @@ public class ModelServer implements SmartLifecycle {
         workers.clear();
     }
 
+    /** Whether new requests are taken (SCU-C-02): false between a {@link #leave} and a {@link #rejoin}. */
+    private volatile boolean accepting = true;
+    /** The cards this server publishes, withdrawn on leave and published again on rejoin; null when none. */
+    private volatile ModelCards.Publisher cards;
+    private final java.util.concurrent.atomic.AtomicLong leaves = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong rejoins = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Ties this server's cards to its participation: {@link #leave} withdraws them, {@link #rejoin} publishes them again.
+     *
+     * @param publisher the server's card publisher
+     * @return this server
+     */
+    public ModelServer cards(ModelCards.Publisher publisher) {
+        this.cards = publisher;
+        return this;
+    }
+
+    /**
+     * Leaves the fleet's model service (srad/springai-callback-updates.md SCU-C-02): withdraws this server's cards, so
+     * readers drop it within a gossip round, stops taking requests, and waits up to {@code drain} for the calls in hand
+     * to finish with their takes still renewed. A call still running after that is interrupted; its take lapses, the
+     * request reappears, and another server answers it. The peer stays a member of the group.
+     *
+     * @param drain how long the calls in hand may take to finish
+     * @return whether every call finished within {@code drain}
+     */
+    public synchronized boolean leave(Duration drain) {
+        accepting = false;
+        ModelCards.Publisher publisher = cards;
+        if (publisher != null) {
+            publisher.withdraw();
+        }
+        long deadline = System.nanoTime() + (drain == null ? 0 : drain.toNanos());
+        boolean done = true;
+        for (Thread worker : List.copyOf(workers)) {
+            long left = deadline - System.nanoTime();
+            try {
+                if (left > 0) {
+                    worker.join(Duration.ofNanos(left));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                done = false;
+                break;
+            }
+            done &= !worker.isAlive();
+        }
+        stop();
+        leaves.incrementAndGet();
+        LOG.log(System.Logger.Level.INFO, "model-server " + servedBy + " left the model service"
+                + (done ? "" : "; calls still running after " + drain + " were interrupted and lapse to another server"));
+        return done;
+    }
+
+    /** {@link #leave(Duration)} with the take lease as the drain. */
+    public boolean leave() {
+        return leave(settings.lease());
+    }
+
+    /** Rejoins after a {@link #leave}: publishes the cards again (a newer version supersedes the withdrawal) and takes requests. */
+    public synchronized void rejoin() {
+        accepting = true;
+        ModelCards.Publisher publisher = cards;
+        if (publisher != null) {
+            publisher.start();
+        }
+        if (!running) {
+            start();
+        }
+        rejoins.incrementAndGet();
+        LOG.log(System.Logger.Level.INFO, "model-server " + servedBy + " rejoined the model service");
+    }
+
+    /** Whether this server takes requests now. */
+    public boolean isAccepting() {
+        return running && accepting;
+    }
+
+    /** How many times this server left and rejoined (SCU-C-05). */
+    public long leaves() {
+        return leaves.get();
+    }
+
+    public long rejoins() {
+        return rejoins.get();
+    }
+
     @Override
     public boolean isRunning() {
         return running;
@@ -174,7 +262,7 @@ public class ModelServer implements SmartLifecycle {
     }
 
     private void loop(Template<ModelRequest> template) {
-        while (running) {
+        while (running && accepting) {
             Optional<TakenEntry<ModelRequest>> taken;
             try {
                 taken = space.take(template, Lease.of(settings.lease()), Duration.ofSeconds(1));

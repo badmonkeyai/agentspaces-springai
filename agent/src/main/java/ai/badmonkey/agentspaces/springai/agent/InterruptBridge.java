@@ -117,6 +117,9 @@ final class InterruptBridge implements AutoCloseable {
     record Shape(String name, Class<?> type) {
     }
 
+    /** The shape of an interrupt a rule asked for (srad/springai-callback-updates.md SCU-S-06). */
+    static final String RULE_APPROVAL = "rule-approval";
+
     /**
      * Records a run's interrupt, asks the desk, and answers the take (SAA-H-01).
      *
@@ -150,13 +153,31 @@ final class InterruptBridge implements AutoCloseable {
         String deskIssuer = "";
         String askId = "";
         Duration keep = interruptedLease;
-        if (!serving.interruptDesk().isEmpty() && !serving.answerFrom().equals("caller")) {
-            HitlClient.Resolution resolution = HitlClient.resolve(serving.interruptDesk(),
+        // SCU-S-06: a rule's approval goes to the desk the rule names (else the serving's), always to a desk, and asks
+        // about the very draft the rule judged, so the desk's decision binds to that entry and nothing else
+        boolean rule = RULE_APPROVAL.equals(shape.name());
+        RuleCheck<?> check = rule && payload instanceof RuleCheck<?> rc ? rc : null;
+        if (rule && check == null) {
+            store.delete(new org.springframework.ai.agent.RunIdentification(sessionId, runId));
+            return failed(runId, replyTags, "a rule approval interrupt takes the RuleCheck the rule node returned as its"
+                    + " payload, not " + (payload == null ? "null" : payload.getClass().getName()));
+        }
+        String deskRef = check != null && !check.desk().isEmpty() ? check.desk() : serving.interruptDesk();
+        if (rule && deskRef.isEmpty()) {
+            store.delete(new org.springframework.ai.agent.RunIdentification(sessionId, runId));
+            return failed(runId, replyTags, "the rule asks for an approval, and neither the rule nor the serving names a"
+                    + " desk to ask");
+        }
+        if (check != null) {
+            question = RuleNodes.question(check);
+        }
+        if (!deskRef.isEmpty() && (rule || !serving.answerFrom().equals("caller"))) {
+            HitlClient.Resolution resolution = HitlClient.resolve(deskRef,
                     group.discovery().find(AssetCard.class, Hitl::isDesk), membershipPolicy(), trust);
             if (!resolution.ok()) {
                 store.delete(new org.springframework.ai.agent.RunIdentification(sessionId, runId));
                 return failed(runId, replyTags, "the agent asked for input, and its desk "
-                        + serving.interruptDesk() + " cannot be asked: " + resolution.refusal());
+                        + deskRef + " cannot be asked: " + resolution.refusal());
             }
             AssetCard desk = resolution.desk();
             Space deskSpace;
@@ -167,7 +188,9 @@ final class InterruptBridge implements AutoCloseable {
                 return failed(runId, replyTags, "the desk " + desk.id() + " takes asks in space '"
                         + Hitl.spaceOf(desk) + "', which group '" + group.name() + "' has not opened");
             }
-            AssetInvocation ask = HitlClient.ask(desk, new HitlClient.Ask(serving.name() + "#interrupt",
+            AssetInvocation ask = HitlClient.ask(desk, check != null
+                    ? Hitl.boundAsk(check.draft(), check.wireType(), question, serving.name(), serving.interruptWithin(), runId)
+                    : new HitlClient.Ask(serving.name() + "#interrupt",
                     payloadJson, question, "", serving.name(), caller == null ? "" : caller,
                     serving.interruptWithin(), runId));
             Duration within = Duration.parse(ask.params().get(Hitl.WITHIN));
@@ -193,7 +216,7 @@ final class InterruptBridge implements AutoCloseable {
         LOG.log(System.Logger.Level.INFO, runId + ": interrupted at " + e.getPath() + "; "
                 + (deskId.isEmpty() ? "the caller answers" : "asked desk " + deskId) + " (kept " + keep + ")");
         return Tagged.of(new AgentInterrupted(runId, serving.name(), question, answerType, payloadJson,
-                deskId.isEmpty() ? "caller" : serving.answerFrom(), deskId, questionId), replyTags);
+                deskId.isEmpty() ? "caller" : rule ? "desk" : serving.answerFrom(), deskId, questionId), replyTags);
     }
 
     /** The interrupt's resume type and how an answer maps to it (§3.5). */
@@ -206,6 +229,9 @@ final class InterruptBridge implements AutoCloseable {
         }
         if (type == Hitl.Decision.class) {
             return new Shape("decision", type);
+        }
+        if (type == RuleApproval.class) {
+            return new Shape(RULE_APPROVAL, RuleApproval.class); // SCU-S-06: the rule's desk, asked about the draft
         }
         if (type != null && payload != null && type.isInstance(payload)) {
             return new Shape("same", type);
@@ -235,6 +261,9 @@ final class InterruptBridge implements AutoCloseable {
         }
         if (answerType.equals(Hitl.Decision.class.getName())) {
             return new Shape("decision", Hitl.Decision.class);
+        }
+        if (answerType.equals(RuleApproval.class.getName())) {
+            return new Shape(RULE_APPROVAL, RuleApproval.class);
         }
         return new Shape("value", null);
     }
@@ -391,6 +420,15 @@ final class InterruptBridge implements AutoCloseable {
         switch (interrupt.shape()) {
             case "decision" -> {
                 return new Answer(json(decision), null, false);
+            }
+            case RULE_APPROVAL -> {
+                // the approval id is the ask's: the entry carries it, and the rule gate reads this decision by it
+                if (decision.approves()) {
+                    return new Answer(json(new RuleApproval(interrupt.askId(), true, by, decision.reason())), null, false);
+                }
+                return interrupt.onReject().equals("resume")
+                        ? new Answer(json(new RuleApproval(interrupt.askId(), false, by, decision.reason())), null, false)
+                        : new Answer(null, "rejected by " + by + ": " + decision.reason(), false);
             }
             case "boolean" -> {
                 if (decision.approves()) {
