@@ -69,14 +69,18 @@ public class FleetUsageAutoConfiguration {
     /**
      * Feeds Spring AI's model observations to the sink.
      *
-     * @param sink  the application's sink, or the default
-     * @param fleet the fleet context
+     * @param sink  the application's sink, or the default, resolved at the first model call
+     * @param fleet the fleet context, resolved at the first model call
      * @return the handler
      */
     @Bean
     @ConditionalOnMissingBean
-    public FleetUsageObservationHandler fleetUsageObservationHandler(UsageSink sink, FleetContext fleet) {
-        return new FleetUsageObservationHandler(sink, fleet.peerId().value());
+    public FleetUsageObservationHandler fleetUsageObservationHandler(
+            org.springframework.beans.factory.ObjectProvider<UsageSink> sink,
+            org.springframework.beans.factory.ObjectProvider<FleetContext> fleet) {
+        // resolved at the first model call: the observation registry builds its handlers before the fleet, and the
+        // fleet's instrumentation (agentspaces-observability) needs the registry (§10.14)
+        return new FleetUsageObservationHandler(sink::getObject, () -> fleet.getObject().peerId().value());
     }
 
     /**

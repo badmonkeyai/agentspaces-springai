@@ -75,14 +75,14 @@ import java.util.function.Supplier;
 public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
 
     /** The tag that addresses a result to one call. */
-    public static final String REPLY_TAG = "aspace.reply";
+    public static final String REPLY_TAG = ai.badmonkey.agentspaces.agent.remote.RemoteActions.REPLY_TAG;
     /** The tag that names a call's run, step and attempt, so a worker can recognise a repeat after resume. */
-    public static final String CORRELATION_TAG = "aspace.correlation";
+    public static final String CORRELATION_TAG = ai.badmonkey.agentspaces.agent.remote.RemoteActions.CORRELATION_TAG;
     /**
      * The hash of a call's input, which its result carries back, so a step run again reuses a result only for the same
      * input (srad/springai-callback-updates.md SCU-S-10, review finding 6).
      */
-    public static final String INPUT_TAG = "aspace.input";
+    public static final String INPUT_TAG = ai.badmonkey.agentspaces.agent.remote.RemoteActions.INPUT_TAG;
     /** Which start of a served run is under way: 1, then one more per resume; set by {@link FleetAgentServer}. */
     public static final org.springframework.ai.agent.AttributeKey<Integer> ATTEMPT =
             org.springframework.ai.agent.AttributeKey.of(FleetAgent.class.getName() + ".attempt", Integer.class);
@@ -329,6 +329,15 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
                 arrived.run();
             }
         }, Lease.of(timeout.plusMinutes(1)));
+        // A worker whose result the rule gate refused answers Refused under this call's reply tag (§10.12).
+        AtomicReference<ai.badmonkey.agentspaces.agent.remote.Refused> refusal = new AtomicReference<>();
+        Subscription refusals = target.resultSpace().notify(Template.of(ai.badmonkey.agentspaces.agent.remote.Refused.class)
+                .whereTag(REPLY_TAG, Matchers.eq(reply)), (SpaceEvent<ai.badmonkey.agentspaces.agent.remote.Refused> event) -> {
+            if (event.kind() == SpaceEvent.Kind.WRITTEN) {
+                refusal.compareAndSet(null, event.entry());
+                arrived.run();
+            }
+        }, Lease.of(timeout.plusMinutes(1)));
         // A served run that stops for an answer says so under this call's reply tag (SAA-C-07).
         AtomicReference<AgentInterrupted> waiting = new AtomicReference<>();
         Subscription interrupts = target.resultSpace().notify(Template.of(AgentInterrupted.class)
@@ -370,6 +379,14 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
                     publish(context, FleetCallEvent.Kind.FAILED, target.agent(), entryId, failed.reason());
                     throw new FleetCallException("'" + target.agent() + "' could not answer entry " + entryId
                             + " (run " + failed.runId() + "): " + failed.reason());
+                }
+                ai.badmonkey.agentspaces.agent.remote.Refused refused = refusal.get();
+                if (refused == null) {
+                    refused = refusedBackstop(target, reply);
+                }
+                if (refused != null) {
+                    publish(context, FleetCallEvent.Kind.FAILED, target.agent(), entryId, "refused: " + refused.kind());
+                    throw new FleetRefusedException(target.agent(), entryId, refused);
                 }
                 AgentInterrupted asked = waiting.get();
                 if (asked == null) {
@@ -423,6 +440,7 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         } finally {
             subscription.close();
             failures.close();
+            refusals.close();
             interrupts.close();
         }
     }
@@ -432,6 +450,18 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
         try {
             List<? extends Space.Entry<AgentInterrupted>> listed = target.resultSpace().readAllEntries(
                     Template.of(AgentInterrupted.class).whereTag(REPLY_TAG, Matchers.eq(reply)), 1);
+            return listed.isEmpty() ? null : listed.get(0).value();
+        } catch (UnsupportedOperationException e) {
+            return null;
+        }
+    }
+
+    /** The backstop for a worker's refusal answer, as for results. */
+    private static ai.badmonkey.agentspaces.agent.remote.Refused refusedBackstop(FleetTarget target, String reply) {
+        try {
+            List<? extends Space.Entry<ai.badmonkey.agentspaces.agent.remote.Refused>> listed = target.resultSpace()
+                    .readAllEntries(Template.of(ai.badmonkey.agentspaces.agent.remote.Refused.class)
+                            .whereTag(REPLY_TAG, Matchers.eq(reply)), 1);
             return listed.isEmpty() ? null : listed.get(0).value();
         } catch (UnsupportedOperationException e) {
             return null;

@@ -92,6 +92,55 @@ class FleetUsageObservationHandlerTest {
     }
 
     @Test
+    void aServedFleetCallCountsUnderTheCallersRunNotTheServersTake() {
+        // srad/springai-callback-updates.md D11: ModelRequest.run, bound by the model server around its provider call,
+        // wins over the server's own take, so a run's calls count together whichever replica made them.
+        List<ModelUsage> recorded = new CopyOnWriteArrayList<>();
+        ObservationRegistry registry = ObservationRegistry.create();
+        registry.observationConfig().observationHandler(new FleetUsageObservationHandler(recorded::add, "peer:z1"));
+        ObservedChatModel model = new ObservedChatModel(registry, "gpt-test", 10, 5);
+        TakeContext server = new FakeTake().context("model-server");
+        TakeContext.bind(server);
+        try {
+            UsageAttribution.forRequest("peer:desk-b", "model-desk:e-1", () -> model.call(new Prompt("served")));
+            model.call(new Prompt("the server's own call"));
+        } finally {
+            TakeContext.unbind();
+        }
+        assertThat(recorded).extracting(ModelUsage::run)
+                .containsExactly("model-desk:e-1", "model-server:" + server.entryId());
+        assertThat(recorded.get(0).requester()).isEqualTo("peer:desk-b");
+        assertThat(UsageAttribution.run()).isEmpty();
+    }
+
+    @Test
+    void aBoundRunWinsOverTheTakeAResumedRunHolds() {
+        // a served run resumed after an interrupt holds its answer's take; the run it binds names its calls
+        TakeContext answer = new FakeTake().context("model-desk");
+        TakeContext.bind(answer);
+        try {
+            assertThat(UsageAttribution.callerRun()).isEqualTo("model-desk:" + answer.entryId());
+            assertThat(UsageAttribution.forRun("model-desk:the-ask", UsageAttribution::callerRun))
+                    .isEqualTo("model-desk:the-ask");
+            assertThat(UsageAttribution.callerRun()).isEqualTo("model-desk:" + answer.entryId());
+        } finally {
+            TakeContext.unbind();
+        }
+    }
+
+    @Test
+    void aCallerInATakeNamesItsRun() {
+        assertThat(UsageAttribution.takeRun()).isEmpty();
+        TakeContext desk = new FakeTake().context("model-desk");
+        TakeContext.bind(desk);
+        try {
+            assertThat(UsageAttribution.takeRun()).isEqualTo("model-desk:" + desk.entryId());
+        } finally {
+            TakeContext.unbind();
+        }
+    }
+
+    @Test
     void theDefaultSinkCountsPerModelAndAgentAndWritesEntries() {
         LocalSpace metrics = LocalSpace.builder("metrics", PeerIdentity.generate().agent("host")).build();
         try {

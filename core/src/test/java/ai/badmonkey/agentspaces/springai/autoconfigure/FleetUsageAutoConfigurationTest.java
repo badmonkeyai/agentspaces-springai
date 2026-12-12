@@ -37,6 +37,23 @@ class FleetUsageAutoConfigurationTest {
         });
     }
 
+    /**
+     * srad/springai-callback-updates.md §10.14 (found by the model desk): the usage meter beside the binder's Micrometer
+     * instrumentation. The registry builds its handlers before the fleet, and the fleet's instrumentation needs the
+     * registry: the handler resolves its sink and peer at the first call, so the context starts.
+     */
+    @Test
+    void theMeterStartsBesideTheFleetsMicrometerInstrumentation() {
+        FleetApps.runner().withConfiguration(org.springframework.boot.autoconfigure.AutoConfigurations.of(
+                        org.springframework.boot.micrometer.observation.autoconfigure.ObservationAutoConfiguration.class,
+                        ai.badmonkey.agentspaces.observability.AgentSpacesObservabilityAutoConfiguration.class))
+                .withPropertyValues("agentspaces.springai.usage.enabled=true").run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(FleetUsageObservationHandler.class);
+                    assertThat(context).hasSingleBean(ai.badmonkey.agentspaces.api.observation.AgentSpacesInstrumentation.class);
+                });
+    }
+
     @Test
     void onItCountsPublishesAndShowsAPanel() {
         FleetApps.runner().withPropertyValues("agentspaces.springai.usage.enabled=true").run(context -> {

@@ -196,6 +196,13 @@
       <scope>test</scope>
     </dependency>
     <dependency>
+      <!-- the usage meter beside the binder's Micrometer instrumentation (srad/springai-callback-updates.md §10.14) -->
+      <groupId>ai.badmonkey.agentspaces</groupId>
+      <artifactId>agentspaces-observability</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
       <groupId>org.springframework.ai</groupId>
       <artifactId>spring-ai-starter-mcp-server-webmvc</artifactId>
       <scope>test</scope>

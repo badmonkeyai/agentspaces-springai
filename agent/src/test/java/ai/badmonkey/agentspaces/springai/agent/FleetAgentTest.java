@@ -156,6 +156,39 @@ public class FleetAgentTest {
         assertThat(agent.result(new Disruption("T3", "storm")).output().carrier()).isEqualTo("rail for T3");
     }
 
+    /**
+     * srad/springai-callback-updates.md §10.12: a worker whose result the rule gate refused answers {@code Refused}
+     * under the call's reply tag; the call fails at once with {@link FleetRefusedException}, and as a model's tool
+     * {@link FleetRefusalFeature} hands the model the refusal as the tool's result.
+     */
+    @Test
+    @Timeout(30)
+    void aRefusedAnswerFailsTheCallAtOnceAndReachesAModelAsTheToolResult() throws Exception {
+        LocalSpace work = space("work");
+        Thread refuser = Thread.ofVirtual().start(() -> {
+            var taken = work.take(ai.badmonkey.agentspaces.api.space.Template.of(Disruption.class),
+                    ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofSeconds(30)), Duration.ofSeconds(20));
+            taken.ifPresent(t -> work.complete(t, new ai.badmonkey.agentspaces.agent.remote.Refused(1, "r1", "T1",
+                    "approval-mismatch", "the approval was for another entry"),
+                    ai.badmonkey.agentspaces.api.space.Lease.of(Duration.ofMinutes(1)),
+                    Map.of(FleetAgent.REPLY_TAG, t.tags().get(FleetAgent.REPLY_TAG))));
+        });
+        FleetAgent<Disruption, Option> agent = new FleetAgents(() -> List.of(target("rail", Disruption.class,
+                Option.class, work))).timeout(Duration.ofSeconds(20)).agent("rail", Disruption.class, Option.class);
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> agent.result(new Disruption("T1", "storm")))
+                .rootCause().isInstanceOf(FleetRefusedException.class).hasMessageContaining("approval-mismatch");
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).as("not the 20 s timeout").isLessThan(Duration.ofSeconds(10));
+        refuser.join();
+
+        FleetRefusedException refused = new FleetRefusedException("rail", "e-1", new ai.badmonkey.agentspaces.agent.remote.Refused(
+                1, "r1", "T1", "approval-mismatch", "the approval was for another entry"));
+        String toolResult = new FleetRefusalFeature().aroundToolCall((name, arguments, context) -> {
+            throw new IllegalStateException("tool failed", refused);
+        }, "rail", "{}", null);
+        assertThat(toolResult).contains("\"refused\":true").contains("\"kind\":\"approval-mismatch\"");
+    }
+
     // ------------------------------------------------------------------ correlation (C-06)
 
     @Test

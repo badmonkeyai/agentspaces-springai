@@ -349,6 +349,7 @@ public final class FleetAgentServer {
         pipeline.installHook(new AttemptHook());
         new FleetLeaseFeature().install(pipeline);
         new FleetObservationFeature(group.binder().instrumentation(), serving.name()).install(pipeline);
+        new FleetRefusalFeature().install(pipeline); // a fleet tool's Refused reaches the model as the tool's result
         if (store != null) {
             new CheckpointFeature(store).install(pipeline);
         }

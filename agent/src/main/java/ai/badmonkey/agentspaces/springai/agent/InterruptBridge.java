@@ -83,6 +83,7 @@ final class InterruptBridge implements AutoCloseable {
     private final AtomicLong refused;
     private volatile Subscription decisions;
     private volatile ScheduledExecutorService sweeper;
+    private volatile Subscription newInterrupts;
     private volatile java.util.function.BooleanSupplier active = () -> true;
 
     InterruptBridge(AgentSpaces.GroupContext group, AgentServing serving, CheckpointCompatibility compatibility,
@@ -281,15 +282,25 @@ final class InterruptBridge implements AutoCloseable {
 
     // ---------------------------------------------------------------- decisions
 
-    /** Starts watching the desk's space for decisions, and sweeps once now and then for ones it missed. */
+    /**
+     * Starts watching the desk's space for decisions, and sweeps once now and then for ones it missed. Every replica
+     * sweeps, also one whose serving names no desk: a rule names its desk per run (SCU-S-06), and the replica that
+     * asked may have left or died before the person decided (found by the model desk, srad/springai-callback-updates.md
+     * §10.11).
+     */
     void start(java.util.function.BooleanSupplier active) {
         this.active = active;
-        if (serving.interruptDesk().isEmpty()) {
-            return;
-        }
         sweeper = Executors.newSingleThreadScheduledExecutor(r -> Thread.ofVirtual()
                 .name("interrupt-decisions-" + serving.name()).unstarted(r));
         sweeper.scheduleWithFixedDelay(this::sweep, 0, SWEEP.toMillis(), TimeUnit.MILLISECONDS);
+        // a replica that is already up sees a new interrupt when it is written, not at its next sweep: it then
+        // watches the desk's space and hears the decision at once (§10.11; measured by the model desk demo)
+        // (it only subscribes here: a sweep would take the interrupt and write it back, which fires this again)
+        newInterrupts = interrupts.notify(waiting(), (SpaceEvent<AgentInterrupt> event) -> {
+            if (event.kind() == SpaceEvent.Kind.WRITTEN && !event.entry().askId().isEmpty()) {
+                deskSpaceOf(event.entry()).ifPresent(this::watch);
+            }
+        }, Lease.of(Duration.ofDays(365)));
     }
 
     /** Subscribes to a desk space the first time an open interrupt names it. */
@@ -538,6 +549,10 @@ final class InterruptBridge implements AutoCloseable {
         Subscription s = decisions;
         if (s != null) {
             s.close();
+        }
+        Subscription n = newInterrupts;
+        if (n != null) {
+            n.close();
         }
         ScheduledExecutorService e = sweeper;
         if (e != null) {

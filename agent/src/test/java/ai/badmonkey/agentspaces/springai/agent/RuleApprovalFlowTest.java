@@ -188,6 +188,81 @@ class RuleApprovalFlowTest {
         assertThat(((Settled) outcome).outcome()).isEqualTo("approval-mismatch,admitted,approval-used");
     }
 
+    /**
+     * srad/springai-callback-updates.md §10.11 (found by the model desk): the replica that asked the rule's desk leaves
+     * before the person decides; the other replica, whose serving names no desk either, still turns the decision into
+     * the resume and finishes the run.
+     */
+    @Test
+    @Timeout(180)
+    void whenTheReplicaThatAskedLeavesTheOtherResumesTheRunOnTheDesksDecision() throws Exception {
+        TcpFleet.Peer a = fleet.peer(0);
+        TcpFleet.Peer b = fleet.peer(a.port());
+        TcpFleet.Peer d = fleet.peer(a.port());
+        TcpFleet.Peer c = fleet.peer(a.port());
+        AssetCard card = InterruptFlowTest.desk(d);
+        await(() -> !a.group().discovery().find(AssetCard.class, x -> x.id().equals(card.id())).isEmpty()
+                && !b.group().discovery().find(AssetCard.class, x -> x.id().equals(card.id())).isEmpty());
+        constraints = LocalSpace.builder("constraints", a.identity().agent("rules")).build();
+        Vocabulary v = new Vocabulary(1, "refunds", 1, "h1", Map.of());
+        constraints.write(v, Lease.of(Duration.ofDays(1)), v.tags());
+        Constraint rule = new Constraint(1, "refunds", 1, "r1", Constraint.PRECEDENCE, "", List.of(), "Refund",
+                List.of("amount>100"), 0, "", "field:caseId", List.of("gate", "approval"), Map.of(), card.id());
+        constraints.write(rule, Lease.of(Duration.ofDays(1)), rule.tags("h1"));
+        gate = ConstraintGate.attach(constraints, null, "constraints", InstantSource.system(), "a")
+                .require("refunds", List.of("Refund"));
+        gate.approvals(new HitlApprovalVerifier(() -> a.group().discovery().find(AssetCard.class, x -> true),
+                () -> a.group().runtime().advertisement().membershipPolicy(), null,
+                desk -> a.group().space(Hitl.spaceOf(desk)), InstantSource.system(), Duration.ofSeconds(2)));
+
+        AgentServing serving = AgentServing.of(SERVING, Claim.class, Settled.class).withSpace("desk")
+                .withLease(Duration.ofSeconds(5));
+        FleetAgentServer onA = new FleetAgentServer(a.group());
+        FleetAgentServer onB = new FleetAgentServer(b.group());
+        fleet.closeLater(onA.serve(refundDesk(), serving));
+        fleet.closeLater(onB.serve(refundDesk(), serving));
+        FleetAgents agents = FleetAgents.over(c.group(), c.identity().peerId()).timeout(Duration.ofSeconds(120));
+        await(() -> !agents.producing(Settled.class).isEmpty());
+        CompletableFuture<Object> call = new CompletableFuture<>();
+        Thread.ofVirtual().start(() -> {
+            try {
+                call.complete(agents.agent(SERVING, Claim.class, Settled.class)
+                        .result(new Claim("c-1", "B-220", 180)).output());
+            } catch (RuntimeException e) {
+                call.complete(e);
+            }
+        });
+        TakenEntry<AssetInvocation> ask = InterruptFlowTest.takeAsk(d);
+
+        // the replica that wrote the interrupt leaves; the other one is the only one left to resume
+        await(() -> !a.group().space("checkpoints").readAllIssued(
+                ai.badmonkey.agentspaces.api.space.Template.of(AgentInterrupt.class), 10).isEmpty());
+        String asker = a.group().space("checkpoints").readAllIssued(
+                ai.badmonkey.agentspaces.api.space.Template.of(AgentInterrupt.class), 10).get(0).issuer().peer().value();
+        boolean askedOnA = asker.equals(a.identity().peerId().value());
+        (askedOnA ? onA : onB).leave(SERVING, Duration.ofSeconds(5));
+
+        Instant now = Instant.now();
+        Map<String, String> result = new LinkedHashMap<>(Map.of(Hitl.VERDICT, Hitl.APPROVED, Hitl.BY, "person:ana",
+                Hitl.ARGS_HASH, ask.entry().params().get(Hitl.ARGS_HASH), Hitl.DECIDED_AT, now.toString(),
+                Hitl.VALID_UNTIL, now.plusSeconds(3600).toString(), Hitl.TICKET, "true"));
+        AssetInvocationResult decision = new AssetInvocationResult(1, ask.entry().invocationId(), "approvals", "ask", true,
+                result, null);
+        HitlTickets.issue(d.desk(), Hitl.Decision.of(decision), InstantSource.system());
+        long decided = System.nanoTime();
+        d.desk().complete(ask, decision, Lease.of(Duration.ofMinutes(10)));
+
+        Object outcome = call.get(120, TimeUnit.SECONDS);
+        Duration toResult = Duration.ofNanos(System.nanoTime() - decided);
+        System.out.println("measured: decision -> result on the other replica " + toResult.toMillis() + " ms");
+        assertThat(outcome).as("the other replica resumed and settled").isInstanceOf(Settled.class);
+        // the other replica was up before the interrupt was written: it heard of it when it was written, not at its
+        // next 30 s sweep (a mechanism check, not a timing goal)
+        assertThat(toResult).as("heard on the interrupt's write, not the next sweep").isLessThan(Duration.ofSeconds(20));
+        assertThat(((Settled) outcome).outcome()).isEqualTo("approval-mismatch,admitted,approval-used");
+        assertThat((askedOnA ? onB : onA).stats().runs()).as("the other replica ran the resume").isPositive();
+    }
+
     private static void await(java.util.function.BooleanSupplier condition) throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
         while (!condition.getAsBoolean()) {

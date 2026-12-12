@@ -36,8 +36,8 @@ import java.util.Objects;
  */
 public class FleetUsageObservationHandler implements ObservationHandler<ChatModelObservationContext> {
 
-    private final UsageSink sink;
-    private final String peer;
+    private final java.util.function.Supplier<UsageSink> sink;
+    private final java.util.function.Supplier<String> peer;
 
     /**
      * Creates the handler.
@@ -46,8 +46,39 @@ public class FleetUsageObservationHandler implements ObservationHandler<ChatMode
      * @param peer this peer, for attribution
      */
     public FleetUsageObservationHandler(UsageSink sink, String peer) {
-        this.sink = Objects.requireNonNull(sink, "sink");
-        this.peer = Objects.requireNonNull(peer, "peer");
+        Objects.requireNonNull(sink, "sink");
+        Objects.requireNonNull(peer, "peer");
+        this.sink = () -> sink;
+        this.peer = () -> peer;
+    }
+
+    /**
+     * Creates the handler over a sink and a peer resolved at the first model call, not at construction. The
+     * observation registry builds its handlers before the fleet exists, and the fleet's own instrumentation needs the
+     * registry: resolving them eagerly is a cycle when {@code agentspaces-observability} is on the classpath (found by
+     * the model desk, srad/springai-callback-updates.md §10.14).
+     *
+     * @param sink where usage goes, resolved once
+     * @param peer this peer, resolved once
+     */
+    public FleetUsageObservationHandler(java.util.function.Supplier<UsageSink> sink,
+                                        java.util.function.Supplier<String> peer) {
+        Objects.requireNonNull(sink, "sink");
+        Objects.requireNonNull(peer, "peer");
+        this.sink = memo(sink);
+        this.peer = memo(peer);
+    }
+
+    private static <T> java.util.function.Supplier<T> memo(java.util.function.Supplier<T> supplier) {
+        java.util.concurrent.atomic.AtomicReference<T> held = new java.util.concurrent.atomic.AtomicReference<>();
+        return () -> {
+            T value = held.get();
+            if (value == null) {
+                value = Objects.requireNonNull(supplier.get());
+                held.compareAndSet(null, value);
+            }
+            return held.get();
+        };
     }
 
     @Override
@@ -80,12 +111,14 @@ public class FleetUsageObservationHandler implements ObservationHandler<ChatMode
         String agent = take.map(t -> t.agent().encoded()).orElse("");
         // srad/agentspaces-springai-agent.md §10.5: the model asked for (a gateway may answer with another), the
         // prompt-cache share of the input, the requester a fleet model call was served for, the take the call ran
-        // under (<agent>:<entry id>, a served Spring AI Agent's run id), the call's duration, the provider's id.
-        String run = take.map(t -> t.agent().localName() + ":" + t.entryId()).orElse("");
+        // under (<agent>:<entry id>, a served Spring AI Agent's run id, or the caller's run for a served fleet call), the call's duration, the provider's id.
+        // A served fleet model call counts under the caller's run (ModelRequest.run), not the server's own take.
+        String run = UsageAttribution.run().orElseGet(() -> take.map(t -> t.agent().localName() + ":" + t.entryId())
+                .orElse(""));
         Long started = context.get(STARTED);
         long millis = started == null ? 0 : java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-        sink.record(new ModelUsage(model, provider == null ? "" : provider, value(usage.getPromptTokens()),
-                value(usage.getCompletionTokens()), value(usage.getTotalTokens()), agent, peer,
+        sink.get().record(new ModelUsage(model, provider == null ? "" : provider, value(usage.getPromptTokens()),
+                value(usage.getCompletionTokens()), value(usage.getTotalTokens()), agent, peer.get(),
                 requested == null ? "" : requested, longValue(usage.getCacheReadInputTokens()),
                 longValue(usage.getCacheWriteInputTokens()), UsageAttribution.requester().orElse(""), run, millis,
                 response.getMetadata().getId()));

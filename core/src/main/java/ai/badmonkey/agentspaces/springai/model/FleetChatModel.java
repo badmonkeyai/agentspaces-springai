@@ -249,7 +249,8 @@ public class FleetChatModel implements ChatModel {
                 ? options.getModel() : defaultModel;
         return new ModelRequest(UUID.randomUUID().toString(), model,
                 WireMapping.toWire(prompt.getInstructions()), WireMapping.toWire(options),
-                WireMapping.toolDefinitions(options), stream, requester);
+                WireMapping.toolDefinitions(options), stream, requester,
+                ai.badmonkey.agentspaces.springai.usage.UsageAttribution.callerRun());
     }
 
     private Observation observation(ModelRequest request) {

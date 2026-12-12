@@ -90,7 +90,10 @@ public final class FleetObservationFeature implements Feature, RunHook {
             TakeContext.bind(take); // so fleet usage attributes a call on another thread to this run
         }
         try {
-            return (ChatResponse) observe(context, "model", model, () -> jp.proceed(prompt, context));
+            // the call's usage names this run on every attempt, also after a resume that holds its answer's take
+            String run = context.getRunId() == null ? null : context.getRunId().runId();
+            return ai.badmonkey.agentspaces.springai.usage.UsageAttribution.forRun(run,
+                    () -> (ChatResponse) observe(context, "model", model, () -> jp.proceed(prompt, context)));
         } finally {
             if (bind) {
                 TakeContext.unbind();

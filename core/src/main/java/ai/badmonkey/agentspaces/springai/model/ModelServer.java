@@ -306,9 +306,10 @@ public class ModelServer implements SmartLifecycle {
             if (request.stream()) {
                 stream(taken, request, model, attempt, chat.get(), prompt);
             } else {
-                // Fleet usage records the requester this call is made for (srad/agentspaces-springai-agent.md §10.5).
+                // Fleet usage records the requester and the run this call is made for (srad/agentspaces-springai-agent.md
+                // §10.5; the run since srad/springai-callback-updates.md D11).
                 ChatResponse response = ai.badmonkey.agentspaces.springai.usage.UsageAttribution
-                        .forRequester(request.requester(), () -> chat.get().call(prompt));
+                        .forRequest(request.requester(), request.run(), () -> chat.get().call(prompt));
                 answer(taken, new ModelResponse(request.requestId(), model, WireMapping.generations(response),
                         WireMapping.usage(response), null, servedBy, attempt));
             }
