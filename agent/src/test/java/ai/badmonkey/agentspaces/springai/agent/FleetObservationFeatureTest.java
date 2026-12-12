@@ -167,6 +167,31 @@ public class FleetObservationFeatureTest {
         assertThat(server.stats().failedAnswers()).isZero();
     }
 
+    /**
+     * srad/springai-callback-updates.md §10.15: a Spring context hands the instrumentation to the fleet at its earliest
+     * lifecycle phase, after the agent is served. The served run's steps are still observed: the feature reads the
+     * binder's instrumentation at each step, not when the agent was served.
+     */
+    @Test
+    @Timeout(30)
+    void anAgentServedBeforeTheInstrumentationArrivesIsStillObserved() throws Exception {
+        FleetAgentServer server = new FleetAgentServer(group);
+        AgentBinder.Bound served = server.serve(desk(), AgentServing.of("desk", Disruption.class, Option.class)
+                .withSpace("desk"));
+        group.binder().instrumentation(new TestInstrumentation(registry)); // after serve, as the hand-off does
+        try {
+            FleetTarget target = new FleetTarget("desk", "desk", "desk_Disruption", "", Disruption.class, Option.class,
+                    desk, desk, Map.of("aspace.action", "desk.desk"));
+            new FleetAgents(() -> List.of(target)).timeout(Duration.ofSeconds(20))
+                    .agent("desk", Disruption.class, Option.class).result(new Disruption("T1", "storm"));
+        } finally {
+            served.close();
+        }
+        assertThat(stopped.stream().filter(c -> c instanceof AgentStepContext))
+                .extracting(c -> ((AgentStepContext) c).kind() + ":" + ((AgentStepContext) c).step())
+                .contains("node:prep", "node:options", "node:wrap");
+    }
+
     private static Observation.ContextView root(Observation.ContextView context) {
         Observation.ContextView at = context;
         while (at.getParentObservation() != null) {

@@ -51,7 +51,7 @@ public final class FleetObservationFeature implements Feature, RunHook {
     private static final ThreadLocal<Supplier<Object>> PENDING = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> IN_RUN_SCOPE = new ThreadLocal<>();
 
-    private final AgentSpacesInstrumentation instrumentation;
+    private final Supplier<AgentSpacesInstrumentation> instrumentation;
     private final String serving;
 
     /**
@@ -59,6 +59,23 @@ public final class FleetObservationFeature implements Feature, RunHook {
      * @param serving         the serving's name, a low-cardinality key
      */
     public FleetObservationFeature(AgentSpacesInstrumentation instrumentation, String serving) {
+        this(constant(instrumentation), serving);
+    }
+
+    private static Supplier<AgentSpacesInstrumentation> constant(AgentSpacesInstrumentation instrumentation) {
+        Objects.requireNonNull(instrumentation, "instrumentation");
+        return () -> instrumentation;
+    }
+
+    /**
+     * The feature over the binder's instrumentation as it is when each step runs, not when the agent was served: a
+     * Spring context hands the instrumentation to the fleet at its earliest lifecycle phase, after served agents are
+     * bound (srad/springai-callback-updates.md §10.15).
+     *
+     * @param instrumentation the binder's instrumentation, read at each step
+     * @param serving         the serving's name
+     */
+    public FleetObservationFeature(Supplier<AgentSpacesInstrumentation> instrumentation, String serving) {
         this.instrumentation = Objects.requireNonNull(instrumentation, "instrumentation");
         this.serving = Objects.requireNonNull(serving, "serving");
     }
@@ -74,7 +91,7 @@ public final class FleetObservationFeature implements Feature, RunHook {
     @Override
     public void onRunStart(ExecutionContext context) {
         // Captured on the take's thread, where its process observation is current; reused on other threads.
-        context.setAttribute(SCOPE, new Scope(instrumentation.wrap(() -> PENDING.get().get())));
+        context.setAttribute(SCOPE, new Scope(instrumentation.get().wrap(() -> PENDING.get().get())));
     }
 
     Object aroundNode(NodeInterceptor.Joinpoint jp, Node<Object, Object> node, Object input, ExecutionContext context) {
@@ -106,7 +123,7 @@ public final class FleetObservationFeature implements Feature, RunHook {
     }
 
     private Object observe(ExecutionContext context, String kind, String step, Supplier<Object> work) {
-        Supplier<Object> observed = () -> instrumentation.observe(
+        Supplier<Object> observed = () -> instrumentation.get().observe(
                 () -> new AgentStepContext(serving, kind, step, context.getRunId().runId(), context.getPath()),
                 c -> work.get());
         Scope scope = context.getAttribute(SCOPE);

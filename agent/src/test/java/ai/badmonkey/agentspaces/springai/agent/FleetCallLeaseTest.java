@@ -33,7 +33,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A served run holds its take while a fleet call inside it waits for the fleet (audit 2026-12-05): with a lease
- * shorter than the remote work (10 s against 24 s), the run is not taken over by another replica, so the remote action runs once.
+ * shorter than the remote work (10 s against 24 s), the run is not taken over by another replica: it starts once and
+ * never resumes elsewhere, and the remote action runs once.
+ *
+ * <p>The remote action is served on one replica. With two, both may claim its input under load (a guarded take acts
+ * on what reached its peer within the settle window, so two peers can each see their claim win), and the action runs
+ * twice whatever the caller's lease does: the at-least-once rule of the fleet's takes, not this test's subject. It made
+ * this test fail once under a parallel build (2026-12-12).
  */
 class FleetCallLeaseTest {
 
@@ -86,15 +92,17 @@ class FleetCallLeaseTest {
         AgentServing rail = AgentServing.of("rail", Disruption.class, Option.class).withSpace("desk")
                 .withLease(Duration.ofSeconds(30));
         fleet.closeLater(new FleetAgentServer(r1.group()).serve(slowRail(railRuns), rail));
-        fleet.closeLater(new FleetAgentServer(r2.group()).serve(slowRail(railRuns), rail));
 
         AgentServing outer = AgentServing.of("disruption-desk", Disruption.class, Option.class).withSpace("desk")
                 .withLease(Duration.ofSeconds(10)); // renewed every 3.3 s: a renewal can reach the other replica late
+        java.util.List<FleetAgentServer> desks = new java.util.ArrayList<>();
         for (TcpFleet.Peer replica : new TcpFleet.Peer[] {a, b}) {
             FleetAgents agents = FleetAgents.over(replica.group(), replica.identity().peerId())
                     .timeout(Duration.ofSeconds(60));
             await(() -> !agents.producing(Option.class).isEmpty(), Duration.ofSeconds(30));
-            fleet.closeLater(new FleetAgentServer(replica.group()).serve(desk(agents), outer));
+            FleetAgentServer server = new FleetAgentServer(replica.group());
+            desks.add(server);
+            fleet.closeLater(server.serve(desk(agents), outer));
         }
 
         FleetAgents callers = FleetAgents.over(c.group(), c.identity().peerId()).timeout(Duration.ofSeconds(60));
@@ -104,8 +112,10 @@ class FleetCallLeaseTest {
                 .result(new Disruption("T1", "storm")).output();
 
         assertThat(answer).isEqualTo(new Option("T1", "rail"));
-        assertThat(railRuns.get()).as("the rail action ran once: the outer run kept its take while waiting")
-                .isEqualTo(1);
+        // the outer run kept its take: it started once, on one replica, and never resumed on the other
+        assertThat(desks.stream().mapToLong(d -> d.stats().runs()).sum()).as("outer runs started").isEqualTo(1);
+        assertThat(desks.stream().mapToLong(d -> d.stats().resumes()).sum()).as("outer runs taken over").isZero();
+        assertThat(railRuns.get()).as("the rail action ran once").isEqualTo(1);
     }
 
     private static void await(java.util.function.BooleanSupplier condition, Duration timeout)
