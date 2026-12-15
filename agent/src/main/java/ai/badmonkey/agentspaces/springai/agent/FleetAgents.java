@@ -116,7 +116,7 @@ public final class FleetAgents {
         return new FleetAgents(() -> actions.available().stream().map(FleetTarget::of).toList());
     }
 
-    /** How long a call waits for its result; default {@value #DEFAULT_TIMEOUT}. */
+    /** How long a call waits for its result; default {@link #DEFAULT_TIMEOUT}. */
     public FleetAgents timeout(Duration timeout) {
         if (timeout == null || timeout.isNegative() || timeout.isZero()) {
             throw new IllegalArgumentException("fleet-agent timeout must be positive: " + timeout);

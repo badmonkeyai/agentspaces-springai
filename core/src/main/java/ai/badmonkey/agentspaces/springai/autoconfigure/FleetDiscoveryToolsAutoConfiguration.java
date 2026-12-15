@@ -16,6 +16,7 @@
 package ai.badmonkey.agentspaces.springai.autoconfigure;
 
 import ai.badmonkey.agentspaces.agent.capability.SemanticClient;
+import ai.badmonkey.agentspaces.api.ad.AssetCard;
 import ai.badmonkey.agentspaces.connect.DataQueryClient;
 import ai.badmonkey.agentspaces.springai.FleetContext;
 import ai.badmonkey.agentspaces.springai.tools.FleetDiscoveryTools;
@@ -75,7 +76,11 @@ public class FleetDiscoveryToolsAutoConfiguration {
             DataQueryClient client = new DataQueryClient(
                     fleet.requiredSpace(config.dataSpace(), "agentspaces.springai.discovery-tools.data-space"),
                     fleet.peerId().value(), fleet.authorizer());
-            fetch = (asset, parameters) -> client.fetch(asset, parameters, config.timeout());
+            // typed items from a card that lists them (SPEC §6.1a), text rows otherwise
+            fetch = FleetDiscoveryTools.preferItems(
+                    asset -> fleet.group().discovery().find(AssetCard.class, card -> card.asset().equals(asset)),
+                    (card, parameters) -> client.items(card, parameters, config.timeout()),
+                    (asset, parameters) -> client.fetch(asset, parameters, config.timeout()));
         }
         FleetTools provider = fleetTools.getIfAvailable();
         return new FleetDiscoveryTools(search, fetch,

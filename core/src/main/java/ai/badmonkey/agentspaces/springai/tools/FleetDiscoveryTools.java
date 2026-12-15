@@ -51,6 +51,32 @@ public class FleetDiscoveryTools {
     public interface Fetch extends BiFunction<String, Map<String, String>, Optional<DataQueryClient.Fetched>> {
     }
 
+    /**
+     * A data fetch that prefers typed items (SPEC §6.1a): an asset whose live card lists {@code items} in its
+     * {@code results} access key is read typed from that card's issuer, and any other asset as text rows, so a
+     * provider that predates typed results never sees a query it would refuse.
+     *
+     * @param cards the live cards of an asset, by its name
+     * @param items the typed read of one card
+     * @param rows  the text read of an asset
+     * @return the fetch
+     */
+    public static Fetch preferItems(java.util.function.Function<String, List<AssetCard>> cards,
+                                    BiFunction<AssetCard, Map<String, String>, Optional<DataQueryClient.Fetched>> items,
+                                    Fetch rows) {
+        Objects.requireNonNull(cards, "cards");
+        Objects.requireNonNull(items, "items");
+        Objects.requireNonNull(rows, "rows");
+        return (asset, parameters) -> {
+            for (AssetCard card : cards.apply(asset)) {
+                if (DataQueryClient.answersItems(card)) {
+                    return items.apply(card, parameters);
+                }
+            }
+            return rows.apply(asset, parameters);
+        };
+    }
+
     private final Search search;
     private final Fetch fetch;
     private final Supplier<List<RemoteActionToolCallback>> fleetTools;
@@ -166,7 +192,8 @@ public class FleetDiscoveryTools {
     @Tool(name = "fetch_fleet_data", description = "Reads rows from a data asset a peer in the"
             + " fleet serves. An identical question asked recently is answered from the fleet's"
             + " shared results without touching the source. Returns the rows, whether they came"
-            + " from the shared results, and which peer served them.")
+            + " from the shared results, and which peer served them. An asset that serves typed items"
+            + " returns them as items, each with its key and a value whose fields keep their types.")
     public String fetchFleetData(
             @ToolParam(description = "The asset's name, as list_fleet_assets returns it") String asset,
             @ToolParam(description = "Query parameters as name-value pairs", required = false)
@@ -187,7 +214,24 @@ public class FleetDiscoveryTools {
         if (result.result().error() != null) {
             out.put("error", result.result().error());
         }
-        out.put("rows", result.result().rows());
+        if (result.result().typed()) {
+            // typed items (SPEC §6.1a): each value keeps its type, and the schema names the data card
+            out.put("schema", result.result().schema().iri() + "@" + result.result().schema().version());
+            List<Map<String, Object>> items = new ArrayList<>();
+            for (ai.badmonkey.agentspaces.connect.DataQueryEntries.Item item : result.result().items()) {
+                Map<String, Object> one = new LinkedHashMap<>();
+                one.put("key", item.key());
+                if (item.deleted()) {
+                    one.put("deleted", true);
+                } else {
+                    one.put("value", item.value());
+                }
+                items.add(one);
+            }
+            out.put("items", items);
+        } else {
+            out.put("rows", result.result().rows());
+        }
         return render(out);
     }
 

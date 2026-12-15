@@ -91,6 +91,34 @@ class FleetDiscoveryToolsTest {
     }
 
     @Test
+    void fetchingATypedAssetReturnsItemsWhoseValuesKeepTheirTypes() {
+        DataQueryEntries.DataResult typed = new DataQueryEntries.DataResult("h", "orders", List.of(), null, "peer:z1",
+                new DataQueryEntries.SchemaRef("https://example.org/order", "2", "sha256:00"),
+                List.of(DataQueryEntries.Item.of("o-1", Map.of("amount", "12.50", "lines", 3L, "rush", true)),
+                        DataQueryEntries.Item.tombstone("o-2", "4", null)), null, null, "");
+        String result = tools((a, p) -> Optional.of(new DataQueryClient.Fetched(typed, false)), 20_000)
+                .fetchFleetData("orders", Map.of());
+        assertThat(result).contains("\"schema\":\"https://example.org/order@2\"", "\"key\":\"o-1\"",
+                "\"amount\":\"12.50\"", "\"lines\":3", "\"rush\":true", "\"key\":\"o-2\"", "\"deleted\":true")
+                .doesNotContain("\"rows\"");
+    }
+
+    @Test
+    void theFetchAsksForItemsOnlyFromACardThatListsThem() {
+        AssetCard typedCard = new AssetCard("aspace://g/asset/orders", PEER.peerId(), GROUP, Instant.now(),
+                Duration.ofMinutes(15), "orders", "u", "d", "query:orders", "PT5M", Map.of(),
+                Map.of("results", "items"));
+        List<String> calls = new java.util.ArrayList<>();
+        FleetDiscoveryTools.Fetch fetch = FleetDiscoveryTools.preferItems(
+                name -> name.equals("orders") ? List.of(asset, typedCard) : List.of(asset),
+                (card, p) -> { calls.add("items " + card.asset()); return Optional.empty(); },
+                (name, p) -> { calls.add("rows " + name); return Optional.empty(); });
+        fetch.apply("orders", Map.of());
+        fetch.apply("ledger", Map.of());
+        assertThat(calls).containsExactly("items orders", "rows ledger");
+    }
+
+    @Test
     void resultsAreCappedBeforeTheyReachTheModel() {
         DataQueryEntries.DataResult big = new DataQueryEntries.DataResult("h", "orders",
                 List.of(Map.of("blob", "x".repeat(5_000))), null, "peer:z1");
