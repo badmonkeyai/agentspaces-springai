@@ -799,6 +799,7 @@ public final class FleetAgentServer {
         }
         AgentInterrupted again = new AgentInterrupted(interrupt.runId(), interrupt.agent(), interrupt.question(),
                 interrupt.answerType(), interrupt.payloadJson(), interrupt.desk().isEmpty() ? "caller"
+                        : ai.badmonkey.agentspaces.constraints.Constraint.namesRole(interrupt.desk()) ? interrupt.desk()
                         : parts.serving().answerFrom(), interrupt.desk(), interrupt.questionId());
         parts.space().write(again, InterruptBridge.resultLease(), tags);
     }

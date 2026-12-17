@@ -75,7 +75,10 @@ public class FleetDiscoveryToolsAutoConfiguration {
         if (config.data()) {
             DataQueryClient client = new DataQueryClient(
                     fleet.requiredSpace(config.dataSpace(), "agentspaces.springai.discovery-tools.data-space"),
-                    fleet.peerId().value(), fleet.authorizer());
+                    fleet.peerId().value(), fleet.authorizer())
+                    // typed results checked against their schema cards by default (srad/a2ui-remix.md §6.8, Phase C decision 2)
+                    .schemaCards(fleet.group().discovery())
+                    .checkSchemas(config.checkSchemas());
             // typed items from a card that lists them (SPEC §6.1a), text rows otherwise
             fetch = FleetDiscoveryTools.preferItems(
                     asset -> fleet.group().discovery().find(AssetCard.class, card -> card.asset().equals(asset)),

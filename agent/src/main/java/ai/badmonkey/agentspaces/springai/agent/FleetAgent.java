@@ -392,9 +392,11 @@ public final class FleetAgent<I, O> extends AbstractAgent<I, O> {
                 if (asked == null) {
                     asked = interruptedBackstop(target, reply);
                 }
-                if (asked != null && "desk".equals(asked.answerFrom())) {
-                    // Only the desk may answer: the call keeps waiting for the run's result, as an A2A task
-                    // stays working (§3.10); the desk's decision resumes the run and its result arrives here.
+                if (asked != null && ("desk".equals(asked.answerFrom())
+                        || ai.badmonkey.agentspaces.constraints.Constraint.namesRole(asked.answerFrom()))) {
+                    // Only the desk, or a holder of the rule's role (srad/springai-callback-updates.md §10.16), may
+                    // answer: the call keeps waiting for the run's result, as an A2A task stays working (§3.10); the
+                    // decision resumes the run and its result arrives here.
                     if (!deskWait) {
                         publish(context, FleetCallEvent.Kind.INTERRUPTED, target.agent(), entryId,
                                 "waiting for approval at " + asked.desk() + ": " + asked.question());

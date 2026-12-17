@@ -75,6 +75,8 @@ class RuleApprovalFlowTest {
     void tearDown() throws Exception {
         if (gate != null) {
             gate.close();
+        }
+        if (constraints != null) {
             constraints.close();
         }
         fleet.close();
@@ -261,6 +263,89 @@ class RuleApprovalFlowTest {
         assertThat(toResult).as("heard on the interrupt's write, not the next sweep").isLessThan(Duration.ofSeconds(20));
         assertThat(((Settled) outcome).outcome()).isEqualTo("approval-mismatch,admitted,approval-used");
         assertThat((askedOnA ? onB : onA).stats().runs()).as("the other replica ran the resume").isPositive();
+    }
+
+    /** The same desk with the typed approval step, settling the amount as approved (an edit, when there is one). */
+    private Agent<Claim, Settled> roleDesk() {
+        Graph<Claim, Settled> graph = Graph.builder().inputType(Claim.class).outputType(Settled.class).build(g -> {
+            Node<Claim, RuleCheck<Claim>> check = RuleNodes.check("approve-check", Claim.class, () -> gate,
+                    c -> new Refund(c.caseId(), c.order(), c.amount(), ""), null);
+            Node<RuleCheck<Claim>, RuleApproval> approve = RuleNodes.approve("approve", Claim.class);
+            Node<RuleApproval, Settled> settle = Node.builder("settle").inputType(RuleApproval.class).outputType(Settled.class)
+                    .action(a -> {
+                        long amount = ((Number) a.orDraft("amount", 180L)).longValue();
+                        // the tool peer's judgement: the refund as first drafted, as approved, and the replay
+                        String asDrafted = gate.beforeResult(new Refund("c-1", "B-220", 180, a.approvalId()), null, Map.of()).kind();
+                        ConstraintGate.Decision approved = gate.beforeResult(new Refund("c-1", "B-220", amount, a.approvalId()), null, Map.of());
+                        String replay = gate.beforeResult(new Refund("c-1", "B-220", amount, a.approvalId()), null, Map.of()).kind();
+                        return new Settled(amount + ":" + asDrafted + "," + (approved.admitted() ? "admitted" : approved.kind())
+                                + "," + replay);
+                    }).build();
+            g.edge(g.start, check);
+            g.edge(check, approve);
+            g.edge(approve, settle);
+            g.edge(settle, g.end);
+        });
+        return GraphAgent.builder(graph).name("refunds").build();
+    }
+
+    /**
+     * srad/springai-callback-updates.md §10.16 (SCU-R-09, S-11 to S-14): a rule that names a role is decided by a holder of
+     * it, with no desk. A decision by someone without the role is ignored and the run keeps waiting; the holder edits the
+     * amount and approves, the run resumes, and the approval admits exactly the edited refund, once.
+     */
+    @Test
+    @Timeout(180)
+    void aRuleThatNamesARoleIsDecidedByAHolderWhoMayEditTheDraft() throws Exception {
+        TcpFleet.Peer a = fleet.peer(0);
+        TcpFleet.Peer lead = fleet.peer(a.port());
+        TcpFleet.Peer c = fleet.peer(a.port());
+        // the rules' space is the replicated desk space here: the rule book, and the role holders' decisions
+        ai.badmonkey.agentspaces.api.space.Space rules = a.group().space("desk");
+        Vocabulary v = new Vocabulary(1, "refunds", 1, "h1", Map.of());
+        rules.write(v, Lease.of(Duration.ofDays(1)), v.tags());
+        Constraint rule = new Constraint(1, "refunds", 1, "r1", Constraint.PRECEDENCE, "", List.of(), "Refund",
+                List.of("amount>100"), 0, "", "field:caseId", List.of("gate", "approval"), Map.of(), "role:refund-lead");
+        rules.write(rule, Lease.of(Duration.ofDays(1)), rule.tags("h1"));
+        gate = ConstraintGate.attach(rules, null, "desk", InstantSource.system(), "a").require("refunds", List.of("Refund"));
+        // the group's warrants, as the gate reads them: only the lead's peer holds refund-lead
+        gate.roles(agent -> java.util.Optional.of(agent.peer().equals(lead.identity().peerId())
+                ? java.util.Set.of("member", "refund-lead") : java.util.Set.of("member")), a.identity().agent("tools"));
+        gate.approvals(ai.badmonkey.agentspaces.constraints.ApprovalVerifier.byApprover(null,
+                new ai.badmonkey.agentspaces.connect.hitl.RoleApprovalVerifier(rules, gate::rolesOf, InstantSource.system(),
+                        Duration.ofSeconds(2))));
+        a.group().binder().constraintGate(gate);
+
+        FleetAgentServer server = new FleetAgentServer(a.group());
+        fleet.closeLater(server.serve(roleDesk(), AgentServing.of(SERVING, Claim.class, Settled.class).withSpace("desk")
+                .withLease(Duration.ofSeconds(5))));
+        FleetAgents agents = FleetAgents.over(c.group(), c.identity().peerId()).timeout(Duration.ofSeconds(120));
+        await(() -> !agents.producing(Settled.class).isEmpty());
+        CompletableFuture<Object> call = new CompletableFuture<>();
+        Thread.ofVirtual().start(() -> {
+            try {
+                call.complete(agents.agent(SERVING, Claim.class, Settled.class).result(new Claim("c-1", "B-220", 180)).output());
+            } catch (RuntimeException e) {
+                call.complete(e);
+            }
+        });
+
+        // the question waits for the role, not for a desk
+        await(() -> !RoleDecisions.waiting(lead.group().space("checkpoints"), "refund-lead").isEmpty());
+        AgentInterrupt question = RoleDecisions.waiting(lead.group().space("checkpoints"), "refund-lead").get(0);
+        assertThat(question.desk()).isEqualTo("role:refund-lead");
+        assertThat(question.question()).startsWith("Approve Refund").contains("\"amount\":180");
+
+        // someone without the role decides: the bridge ignores it, and the run keeps waiting
+        RoleDecisions.decide(c.group().space("desk"), question, "person:mallory", true, Map.of(), "");
+        await(() -> server.stats().forgedDecisions() >= 1);
+        assertThat(call).as("a decision by a non-holder does not resume the run").isNotDone();
+
+        // the holder edits the amount and approves: the run settles the edited refund, once
+        RoleDecisions.decide(lead.group().space("desk"), question, "person:lead", true, Map.of("amount", 150), "partial");
+        Object outcome = call.get(120, TimeUnit.SECONDS);
+        assertThat(outcome).as("the run resumed and settled").isInstanceOf(Settled.class);
+        assertThat(((Settled) outcome).outcome()).isEqualTo("150:approval-mismatch,admitted,approval-used");
     }
 
     private static void await(java.util.function.BooleanSupplier condition) throws InterruptedException {

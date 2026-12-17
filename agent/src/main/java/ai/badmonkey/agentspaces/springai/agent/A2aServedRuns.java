@@ -61,7 +61,9 @@ public final class A2aServedRuns implements A2aRunProtocol {
             if (!interrupted.desk().isEmpty()) {
                 metadata.put("agentspaces.desk", interrupted.desk());
             }
-            if (interrupted.answerFrom().equals("desk")) {
+            // a desk or a role decides (§10.16): the A2A caller waits, and does not answer
+            if (interrupted.answerFrom().equals("desk")
+                    || ai.badmonkey.agentspaces.constraints.Constraint.namesRole(interrupted.answerFrom())) {
                 return new Outcome(A2aMessages.States.WORKING, "waiting for approval at " + interrupted.desk()
                         + ": " + interrupted.question(), metadata);
             }

@@ -78,6 +78,25 @@ public final class RuleNodes {
         }).build();
     }
 
+    /**
+     * The step where a person decides a draft the rule did not admit (srad/springai-callback-updates.md SCU-S-11): an
+     * interrupt from the {@link RuleCheck} to a {@link RuleApproval}. The rule names who decides. A desk is asked
+     * about this very draft and manages the approval as it likes (SCU-S-06). For a role, a holder of it approves, edits
+     * or rejects it with a decision in the rules' space, and no desk is involved (§10.16, SCU-S-12). Route
+     * {@link RuleCheck#needsApproval()} here; {@link RuleApproval#approved()} then says how to go on.
+     *
+     * @param name      the node's name
+     * @param inputType the type the rule check judged ({@code RuleCheck<I>}'s {@code I})
+     * @param <I>       that type
+     * @return the node
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static <I> Node<RuleCheck<I>, RuleApproval> approve(String name, Class<I> inputType) {
+        Objects.requireNonNull(inputType, "inputType");
+        Class<RuleCheck<I>> in = (Class<RuleCheck<I>>) (Class) RuleCheck.class;
+        return org.springframework.ai.agent.graph.builtins.AgentNodes.interrupt(name, in, RuleApproval.class, check -> check);
+    }
+
     /** The question a desk is asked about a draft: the requester's own words, never a model's. */
     static String question(RuleCheck<?> check) {
         String type = Event.simpleName(check.wireType());

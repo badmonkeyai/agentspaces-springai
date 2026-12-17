@@ -50,6 +50,16 @@ class FleetDiscoveryToolsAutoConfigurationTest {
     }
 
     @Test
+    void typedResultsAreCheckedUnlessCheckSchemasIsOff() {
+        // srad/a2ui-remix.md §6.8, Phase C decision 2: the data tool's client checks typed results by default
+        FleetApps.runner().run(context -> assertThat(context.getBean(AgentSpacesSpringAiProperties.class)
+                .discoveryTools().checkSchemas()).isTrue());
+        FleetApps.runner().withPropertyValues("agentspaces.springai.discovery-tools.check-schemas=false")
+                .run(context -> assertThat(context.getBean(AgentSpacesSpringAiProperties.class)
+                        .discoveryTools().checkSchemas()).isFalse());
+    }
+
+    @Test
     void theDataToolWithoutItsSpaceFailsWithTheYamlThatAddsIt() {
         FleetApps.runner().withPropertyValues("agentspaces.springai.discovery-tools.data=true")
                 .run(context -> assertThat(context).hasFailed().getFailure().rootCause()

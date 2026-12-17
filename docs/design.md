@@ -709,6 +709,7 @@ a model can reach, or that sends prompts across the fleet, defaults off.
 | `tools.on-timeout` | `result` | `result` returns an explanatory tool result; `throw` raises |
 | `discovery-tools.agents`, `.data`, `.assets` | `false` | Register each `FleetDiscoveryTools` method |
 | `discovery-tools.max-result-chars` | `20000` | Cap on data returned to the model |
+| `discovery-tools.check-schemas` | `true` | Check typed results against their schema cards (issuer, declaration, digest, items); a result that fails is refused and an item that fails is left out. `false` returns them as they came |
 | `capability-tools.vote`, `.aggregate` | `false` | Register the vote tools and the aggregate tools of `FleetCapabilityTools` |
 | `capability-tools.ballot-lease`, `.settle-timeout` | `1h`, `10s` | The lease of proposals and ballots the tools write; how long `read_estimate` waits for a settled estimate |
 | `take-lease.enabled` | `true` | Add `TakeLeaseAdvisor` to every auto-configured `ChatClient.Builder` through a `ChatClientBuilderCustomizer` |

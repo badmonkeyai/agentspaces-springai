@@ -128,6 +128,10 @@ public record AgentSpacesSpringAiProperties(
      * @param dataSpace      the space data queries travel through
      * @param timeout        how long a remote discovery query or data fetch waits
      * @param maxResultChars cap on the text any of these tools returns to the model
+     * @param checkSchemas   check the typed results {@code fetch_fleet_data} reads against their schema cards (on by
+     *                       default, srad/a2ui-remix.md §6.8, Phase C decision 2): a result whose issuer, declaration or
+     *                       digest does not hold is refused, and an item that fails its schema is left out; false returns
+     *                       them as they came
      */
     public record DiscoveryTools(
             @DefaultValue("false") boolean agents,
@@ -135,7 +139,8 @@ public record AgentSpacesSpringAiProperties(
             @DefaultValue("false") boolean data,
             @DefaultValue("data") String dataSpace,
             @DefaultValue("10s") Duration timeout,
-            @DefaultValue("20000") int maxResultChars) {
+            @DefaultValue("20000") int maxResultChars,
+            @DefaultValue("true") boolean checkSchemas) {
 
         /** Validates the values. */
         public DiscoveryTools {
@@ -147,7 +152,7 @@ public record AgentSpacesSpringAiProperties(
         }
 
         static DiscoveryTools defaults() {
-            return new DiscoveryTools(false, false, false, "data", Duration.ofSeconds(10), 20_000);
+            return new DiscoveryTools(false, false, false, "data", Duration.ofSeconds(10), 20_000, true);
         }
     }
 

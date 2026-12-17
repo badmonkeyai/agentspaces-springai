@@ -81,7 +81,8 @@ final class InterruptBridge implements AutoCloseable {
     private final HitlClient.Trust trust;
     private final AtomicLong forged;
     private final AtomicLong refused;
-    private volatile Subscription decisions;
+    /** One subscription per space decisions are written in: each desk's, and the rules' space for roles. */
+    private final java.util.Map<Space, Subscription> decisions = new java.util.concurrent.ConcurrentHashMap<>();
     private volatile ScheduledExecutorService sweeper;
     private volatile Subscription newInterrupts;
     private volatile java.util.function.BooleanSupplier active = () -> true;
@@ -172,7 +173,21 @@ final class InterruptBridge implements AutoCloseable {
         if (check != null) {
             question = RuleNodes.question(check);
         }
-        if (!deskRef.isEmpty() && (rule || !serving.answerFrom().equals("caller"))) {
+        boolean byRole = check != null && ai.badmonkey.agentspaces.constraints.Constraint.namesRole(deskRef);
+        if (byRole) {
+            // §10.16, SCU-S-12: a role decides, and no desk is asked. A holder of the role writes a decision on this
+            // question in the rules' space; the bridge turns it into the resume as it does a desk's
+            Optional<Space> rules = rulesSpace();
+            if (rules.isEmpty()) {
+                store.delete(new org.springframework.ai.agent.RunIdentification(sessionId, runId));
+                return failed(runId, replyTags, "the rule asks a holder of " + deskRef + ", and this peer has no rule"
+                        + " gate whose space would hold the decision");
+            }
+            watch(rules.get()); // before the interrupt, so a decision cannot slip past
+            deskId = deskRef;
+            askId = java.util.UUID.randomUUID().toString();
+            keep = (serving.interruptWithin() == null ? interruptedLease : serving.interruptWithin()).plus(GRACE);
+        } else if (!deskRef.isEmpty() && (rule || !serving.answerFrom().equals("caller"))) {
             HitlClient.Resolution resolution = HitlClient.resolve(deskRef,
                     group.discovery().find(AssetCard.class, Hitl::isDesk), membershipPolicy(), trust);
             if (!resolution.ok()) {
@@ -217,7 +232,8 @@ final class InterruptBridge implements AutoCloseable {
         LOG.log(System.Logger.Level.INFO, runId + ": interrupted at " + e.getPath() + "; "
                 + (deskId.isEmpty() ? "the caller answers" : "asked desk " + deskId) + " (kept " + keep + ")");
         return Tagged.of(new AgentInterrupted(runId, serving.name(), question, answerType, payloadJson,
-                deskId.isEmpty() ? "caller" : rule ? "desk" : serving.answerFrom(), deskId, questionId), replyTags);
+                deskId.isEmpty() ? "caller" : byRole ? deskId : rule ? "desk" : serving.answerFrom(), deskId, questionId),
+                replyTags);
     }
 
     /** The interrupt's resume type and how an answer maps to it (§3.5). */
@@ -303,12 +319,9 @@ final class InterruptBridge implements AutoCloseable {
         }, Lease.of(Duration.ofDays(365)));
     }
 
-    /** Subscribes to a desk space the first time an open interrupt names it. */
+    /** Subscribes to a space decisions are written in, the first time an open interrupt names it. */
     private void watch(Space deskSpace) {
-        if (decisions == null) {
-            synchronized (this) {
-                if (decisions == null) {
-                    decisions = deskSpace.notify(Template.of(AssetInvocationResult.class),
+        decisions.computeIfAbsent(deskSpace, space -> space.notify(Template.of(AssetInvocationResult.class),
                             (SpaceEvent<AssetInvocationResult> event) -> {
                                 if (event.kind() == SpaceEvent.Kind.WRITTEN) {
                                     String id = event.entry().invocationId();
@@ -319,10 +332,7 @@ final class InterruptBridge implements AutoCloseable {
                                         Thread.ofVirtual().start(() -> decide(id));
                                     }
                                 }
-                            }, Lease.of(Duration.ofDays(365)));
-                }
-            }
-        }
+                            }, Lease.of(Duration.ofDays(365))));
     }
 
     /** Looks at every waiting interrupt of this serving. */
@@ -372,23 +382,27 @@ final class InterruptBridge implements AutoCloseable {
         Map<String, String> runTag = Map.of(SpaceCheckpointStore.RUN_TAG, interrupt.runId());
         Optional<Space> deskSpace = deskSpaceOf(interrupt);
         if (deskSpace.isEmpty()) {
-            interrupts.complete(taken.get(), interrupt, keep, runTag);
+            interrupts.complete(taken.get(), interrupt, keepFor(interrupt, keep), runTag);
             return;
         }
+        String role = ai.badmonkey.agentspaces.constraints.Constraint.roleOf(interrupt.desk());
         List<Space.Issued<AssetInvocationResult>> results = deskSpace.get().readAllIssued(
                 Template.of(AssetInvocationResult.class).where("invocationId", Matchers.eq(askId)), 16);
         Optional<Hitl.Decision> decision = Optional.empty();
         for (Space.Issued<AssetInvocationResult> result : results) {
-            if (result.issuer().peer().value().equals(interrupt.deskIssuer())) {
+            boolean decider = role.isEmpty() ? result.issuer().peer().value().equals(interrupt.deskIssuer())
+                    : holds(result.issuer(), role); // §10.16, SCU-S-12: a holder of the role, by the group's warrants
+            if (decider) {
                 decision = Optional.of(Hitl.Decision.of(result.entry()));
             } else {
                 forged.incrementAndGet();
                 LOG.log(System.Logger.Level.WARNING, interrupt.runId() + ": ignored a decision on ask " + askId
-                        + " written by " + result.issuer() + ", not the desk's issuer " + interrupt.deskIssuer());
+                        + " written by " + result.issuer() + (role.isEmpty() ? ", not the desk's issuer "
+                        + interrupt.deskIssuer() : ", who does not hold role " + role));
             }
         }
         if (decision.isEmpty()) {
-            interrupts.complete(taken.get(), interrupt, keep, runTag);
+            interrupts.complete(taken.get(), interrupt, keepFor(interrupt, keep), runTag);
             return;
         }
         Answer answer = answer(interrupt, decision.get());
@@ -435,7 +449,9 @@ final class InterruptBridge implements AutoCloseable {
             case RULE_APPROVAL -> {
                 // the approval id is the ask's: the entry carries it, and the rule gate reads this decision by it
                 if (decision.approves()) {
-                    return new Answer(json(new RuleApproval(interrupt.askId(), true, by, decision.reason())), null, false);
+                    // an edit binds the approval to the edited draft: the run settles the edited fields (SCU-S-13)
+                    return new Answer(json(new RuleApproval(interrupt.askId(), true, by, decision.reason(),
+                            edits(decision.amendedArguments()))), null, false);
                 }
                 return interrupt.onReject().equals("resume")
                         ? new Answer(json(new RuleApproval(interrupt.askId(), false, by, decision.reason())), null, false)
@@ -516,7 +532,48 @@ final class InterruptBridge implements AutoCloseable {
                 .where("state", Matchers.eq(AgentInterrupt.WAITING));
     }
 
+    /** The rules' space, where role holders write their decisions (§10.16, D13); empty when this peer has no gate. */
+    private Optional<Space> rulesSpace() {
+        ai.badmonkey.agentspaces.constraints.ConstraintGate gate = group.binder().constraintGate();
+        return gate == null ? Optional.empty() : Optional.ofNullable(gate.space());
+    }
+
+    /** Whether an agent holds a role now, by the group's warrants as the rule gate reads them (§10.16, SCU-R-10). */
+    private boolean holds(ai.badmonkey.agentspaces.common.id.AgentId agent, String role) {
+        ai.badmonkey.agentspaces.constraints.ConstraintGate gate = group.binder().constraintGate();
+        return gate != null && gate.rolesOf(agent).map(held -> held.contains(role)).orElse(false);
+    }
+
+    /**
+     * How long a waiting interrupt is written back for: a role's question keeps the wait it was asked with (a person
+     * may take days), a desk's the hour the desk path always used.
+     */
+    private Lease keepFor(AgentInterrupt interrupt, Lease keep) {
+        if (!ai.badmonkey.agentspaces.constraints.Constraint.namesRole(interrupt.desk())) {
+            return keep;
+        }
+        Duration wait = serving.interruptWithin() == null ? interruptedLease : serving.interruptWithin();
+        Duration left = Duration.between(Instant.now(), interrupt.asked().plus(wait).plus(GRACE));
+        return Lease.of(left.isNegative() || left.isZero() ? GRACE : left);
+    }
+
+    /** The fields a decision's edit changed, from its {@code amendedArguments}; empty when none. */
+    @SuppressWarnings("unchecked")
+    static java.util.Map<String, Object> edits(String amendedArguments) {
+        if (amendedArguments == null || amendedArguments.isBlank()) {
+            return java.util.Map.of();
+        }
+        try {
+            return JSON.readValue(amendedArguments, java.util.LinkedHashMap.class);
+        } catch (JacksonException e) {
+            return java.util.Map.of();
+        }
+    }
+
     private Optional<Space> deskSpaceOf(AgentInterrupt interrupt) {
+        if (ai.badmonkey.agentspaces.constraints.Constraint.namesRole(interrupt.desk())) {
+            return rulesSpace();
+        }
         return group.discovery().find(AssetCard.class, c -> c.id().equals(interrupt.desk())).stream().findFirst()
                 .flatMap(card -> {
                     try {
@@ -546,10 +603,8 @@ final class InterruptBridge implements AutoCloseable {
 
     @Override
     public void close() {
-        Subscription s = decisions;
-        if (s != null) {
-            s.close();
-        }
+        decisions.values().forEach(Subscription::close);
+        decisions.clear();
         Subscription n = newInterrupts;
         if (n != null) {
             n.close();
