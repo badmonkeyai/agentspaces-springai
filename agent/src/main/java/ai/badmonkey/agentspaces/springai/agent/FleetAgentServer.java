@@ -267,7 +267,7 @@ public final class FleetAgentServer {
     }
 
     /**
-     * Which desk issuers a {@code #name} interrupt desk may resolve to (hitl.md §3.4): pinned issuers, or a platform's
+     * Which desk issuers a {@code #name} interrupt desk may resolve to (SPEC §6.1a, "A desk of people"): pinned issuers, or a platform's
      * proof. The open core's default trusts a {@code #name} only in a group that is not open; a full card id names one
      * issuer's desk always.
      *

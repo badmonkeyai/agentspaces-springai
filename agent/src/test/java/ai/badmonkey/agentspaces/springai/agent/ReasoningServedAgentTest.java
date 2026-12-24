@@ -57,7 +57,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A Spring AI Agent served agent on a reasoning model (srad/reasoning-models.md RM-08): the agent's step runs a
+ * A Spring AI Agent served agent on a reasoning model: the agent's step runs a
  * Spring AI tool loop through the fleet model, whose model signs its thinking and, as Anthropic's Messages API does,
  * refuses a tool turn sent back without it. The call answers only if the signed thinking rides the loop, through Spring
  * AI 2.1's {@code AssistantMessage} and the fleet model's W2 reasoning parts.

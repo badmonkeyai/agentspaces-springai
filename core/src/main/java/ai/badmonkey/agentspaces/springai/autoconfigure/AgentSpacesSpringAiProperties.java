@@ -129,7 +129,7 @@ public record AgentSpacesSpringAiProperties(
      * @param timeout        how long a remote discovery query or data fetch waits
      * @param maxResultChars cap on the text any of these tools returns to the model
      * @param checkSchemas   check the typed results {@code fetch_fleet_data} reads against their schema cards (on by
-     *                       default, srad/a2ui-remix.md §6.8, Phase C decision 2): a result whose issuer, declaration or
+     *                       default, SPEC §6.1a, "Resolving and trust"): a result whose issuer, declaration or
      *                       digest does not hold is refused, and an item that fails its schema is left out; false returns
      *                       them as they came
      */
