@@ -2,6 +2,8 @@
 
 Written for: Spring AI developers who build with agentspaces-springai.
 
+How to secure an agentspaces-springai fleet: which spaces need their own admission and content keys, and why.
+
 - **Prompts cross the fleet under F3 and F4.** Give the conversation and model
   spaces their own admission (`allowlist`, `credential`, or `authorizer`) and a
   group content key.
