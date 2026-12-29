@@ -28,14 +28,14 @@ The design of agentspaces-springai: the decisions behind it and why each one was
 - [8. Configuration](#8-configuration)
 - [9. Security](#9-security)
 - [10. Changes outside the project](#10-changes-outside-the-project)
-- [11. Remaining follow-ups](#11-remaining-follow-ups)
+- [11. Follow-ups](#11-follow-ups)
 - [12. Sources](#12-sources)
-- [13. Implementation record](#13-implementation-record)
+- [13. Where the build departed from the design](#13-where-the-build-departed-from-the-design)
 <!-- /toc -->
 
 > This design memo was written in the AgentSpaces development workspace, where this project sat beside the core repository (`agentspaces/`), the Clojure bindings, and Party Bus. Paths such as "the workspace root" refer to that layout; in this repository the project root is the workspace root's `agentspaces-springai/`.
 
-Status: implemented, 2026-09-30; every task of the implementation plan verified done, 2026-10-03. Sections 1 to 11 are the approved design; section 13 records how the build departed from it and what remains.
+Status: implemented. Sections 1 to 11 are the design; section 13 records where the build departed from it.
 Scope: a new standalone project, `agentspaces-springai`, that lets a Spring AI
 application join an AgentSpaces fleet and use it directly, with no Embabel
 dependency; and the platform upgrade to Spring AI 2.0, Spring Boot 4, Spring
@@ -773,20 +773,18 @@ a model can reach, or that sends prompts across the fleet, defaults off.
 | An `Embedder` bean, `@ConditionalOnMissingBean`, defaulting to `HashingEmbedder`, used by `registerCapabilities` | `agentspaces-spring-boot-autoconfigure` | F5 |
 | Embedder identity (`embedder`, `dimensions`, `normalized`) on the semantic-discovery advertisement, and matching-embedder routing for remote queries | `agentspaces-capabilities`, SPEC §8 | F5 |
 | `Authorizer.Operation.MODEL_SERVE`, its grant list, and its OIDC scope | `agentspaces-api`, `agentspaces-peering`, `agentspaces-auth-oidc`, starter properties, SPEC §11 | F4 |
-| The Boot 4, Spring Framework 7, and Embabel 1.5 upgrade | core reactor, Party Bus, `verify-all.sh` | The platform upgrade (section 13) |
+| The Boot 4, Spring Framework 7, and Embabel 1.5 upgrade | core reactor, Party Bus | The platform upgrade |
 
 The operation list and advertisement parameters are not fixed wire structures,
 so no golden vector should change; the three conformance suites (Java, Python,
 TypeScript) confirm it.
 
-## 11. Remaining follow-ups
+## 11. Follow-ups
 
-1. **Spring AI Agents.** The experimental Spring AI Agents project is due in
-   November 2026. Review the design against it when it appears, since it may
-   define agent and delegation abstractions that fleet tools should implement.
-2. **Spring AI 2.1.** 2.1 introduces a message-parts model (`MessagePart`,
-   `ToolCallPart`, `ReasoningPart`). The wire records should gain reasoning parts
-   when 2.1 goes GA.
+1. **Spring AI Agent.** The `agentspaces-springai-agent` module runs Spring AI Agent's agents on a fleet; see
+   [Spring AI Agent on a fleet](agents.md).
+2. **Spring AI 2.1.** The project builds on Spring AI 2.1.0, and the wire records carry its message parts, reasoning
+   parts included, between peers.
 3. **Enterprise gateway.** When `aspace:cap/llm-gateway` is built, confirm it
    layers onto F4's wire records without an open-source protocol change.
 
@@ -800,35 +798,11 @@ Embabel (fetched 2026-09-30):
 - [embabel-agent](https://github.com/embabel/embabel-agent) (1.5.2 on Maven Central, 2026-09-16), [user guide](https://docs.embabel.com/)
 
 AgentSpaces:
-- `agentspaces/embabel-agentspaces/`, `agentspaces/agentspaces-agent/` (`AgentBinder`, `RemoteActions`), `agentspaces/agentspaces-spring-boot-autoconfigure/`, `agentspaces/agentspaces-spring-stubs/`, `agentspaces/agentspaces-connect-core/`, `agentspaces/integration-tests/spring-boot-it/`, `agentspaces-partybus/`, `verify-all.sh`
-- `ENTERPRISE.md` (llm-gateway, result-cache), `COMPETITIVE.md` §5 and §6, `WHY.md` (the model-gateway peer), `USE-CASES.md` §4
+- `agentspaces/embabel-agentspaces/`, `agentspaces/agentspaces-agent/` (`AgentBinder`, `RemoteActions`), `agentspaces/agentspaces-spring-boot-autoconfigure/`, `agentspaces/agentspaces-spring-stubs/`, `agentspaces/agentspaces-connect-core/`, `agentspaces/integration-tests/spring-boot-it/`, `agentspaces-partybus/`
 
-## 13. Implementation record
+## 13. Where the build departed from the design
 
-The whole plan shipped: phase 0 (the platform upgrade) and F1 through F8, each
-with the tests its plan named. The step-by-step implementation plan, once
-section 11, is removed now that every task in it is verified done; this section
-records where the build departed from sections 1 to 11, and why, so the design
-stays accurate.
-
-**Platform.**
-- Spring Boot 4.1.1, Spring Framework 7.0.9, Spring AI 2.0.1, Embabel 1.5.2.
-- The Spring stubs needed no change: every stubbed name is unchanged in Boot 4.1.
-- The core's Jackson 2 pin moved from 2.19.0 to 2.21.5, the version Boot 4.1
-  manages, through `jackson-bom` (since 2.20, `jackson-annotations` carries a
-  major.minor version only). The golden vectors are byte-identical on 2.21.5, so
-  nothing was regenerated.
-- Jackson then moved to 2.21.7 and 3.1.7 (2026-10-02) for security advisories
-  fixed since Boot 4.1.1's 2.21.5 and 3.1.5. This project imports both Jackson
-  BOMs ahead of the Boot and Spring AI BOMs, so the patched versions win; the
-  golden vectors are byte-identical on them too. Drop the override once Boot
-  manages 3.1.7 or later.
-- Byte Buddy moved to 1.18.11 (Boot's version, which supports Java 25).
-- `integration-tests/embabel-it` is the first test against a real Embabel
-  artifact: Embabel's GOAP planner reaches a goal through a fleet action.
-- `agentspaces-dependencies` now lists every published module.
-- `verify-all.sh` builds Party Bus under `-Pembabel`, the Clojure bindings, and
-  this project.
+F1 through F9 are built. This section records where the build departed from sections 1 to 11, and why.
 
 **Spring AI facts the design depended on (the "verify" items).**
 - `ChatClient` reads a `ToolCallbackProvider` on every request, so the live tool
@@ -915,85 +889,5 @@ stays accurate.
   lifecycle. The store is looked up when the provider is built rather than
   required by `@ConditionalOnBean`, since a vector store's own auto-configuration
   may run later; enabling the feature without one fails at startup.
-- **The two-application model test runs in the default build.** Every test in
-  this project boots real Spring, so `FleetModelSpringBootTest` needs no
-  `spring-it` profile: the caller is the `@SpringBootTest` context, with its own
-  provider beside `fleetChatModel`, and the server is a second Boot application
-  started before it.
-- **No separate MCP spike test.** `FleetMcpExportFlowTest` runs the runtime
-  tool API (`addTool`, `removeTool`, `notifyToolsListChanged`) against the real
-  MCP server over Streamable HTTP, which is what the spike was to establish.
-- **Test shapes.** Several tests prove their task with a different setup than
-  the plan sketched: Boot contexts started with `SpringApplicationBuilder`
-  rather than `@SpringBootTest` (the examples, the flow tests); the crash-safe
-  worker test with two workers and a 2-second lease rather than three workers
-  and a two-minute claim; the take-lease advisor's stream renewals on a real
-  scheduler rather than `TestClock`; the tool provider's unit tests over a fake
-  action supplier rather than a hand-built discovery cache; and pull-once
-  across two agents proven over the vector store (`VectorStoreAssetProviderFlowTest`)
-  and with one agent asking twice over a table asset.
 - **SPEC v0.1.12** records the embedder identity on semantic discovery (§8) and
   `MODEL_SERVE` (§11); no golden vector changed.
-
-**Audits against the plan.** A first pass over the design (sections 7 to 10)
-and the plan found every feature, extension point, property, and
-auto-configuration condition built as planned, and five test commitments from
-the plan unmet. All five are now closed:
-- `FleetChatModelLocalTest` checks the streamed flux with `StepVerifier`, in
-  order despite out-of-order and duplicated chunks, and checks that cancelling it
-  writes a `ModelCancel`.
-- The same test asserts the `agentspaces.model.request` observation through
-  `TestObservationRegistry`, and that a stopped `ModelServer` takes no requests.
-- A conversation larger than the 64 KiB inline limit round-trips through
-  `SpaceChatMemoryRepository`, content-addressed.
-- No test calls a hosted model or needs a key. `OpenAiClientModelServiceTest`
-  serves Spring AI's real OpenAI client through `ModelServer` and calls it
-  through `FleetChatModel`, blocking and streamed, against a local stand-in
-  for the chat completions API. Party Bus's `LiveSourcesOpenAiClientTest`
-  fills a record through the same client and stand-in. `ModelServer` lays the
-  request's options over the provider's own defaults, because a Spring AI 2.0
-  provider model reads only its own options class.
-
-The audit also hardened `CrashSafeWorkerFlowTest`. Spring AI hands a tool's
-exception back to the model as a tool result, so a worker interrupted by its
-context closing could run out its loop against the call cap and complete the task
-before its space closed. The test's first worker now fails at its model once
-killed, as a crashed process would.
-
-A second, task-by-task pass (2026-10-03) read every task's code and test and
-found what the first pass missed. Each is now closed:
-- **The vector store had no bean.** It is now auto-configured and served
-  (`FleetVectorStoreAutoConfigurationTest`: off by default, a query through the
-  data space answered from the store, fail-fast without a store or its space,
-  back-off without the vector store module, and an application provider bean).
-- **The two-application model test was missing.** `FleetModelSpringBootTest`
-  injects `fleetChatModel` by name beside the caller's own provider, which stays
-  the `ChatModel` by type, and the other application serves both a call and a
-  stream.
-- **`FleetMcpToolSync` had no unit test.** `FleetMcpToolSyncTest` drives it with
-  fleet changes against a mock `McpSyncServer`: the include filter, adds,
-  removes, no notification when nothing changed, extra tools, and stop.
-- **`TakeContext` was untested in the ordered-take loop.** The `@OrderedTake`
-  cluster test now asserts each confirmation runs inside its own take.
-- **`ModelCatalog` had no unit test.** `ModelCatalogTest` covers the default,
-  `model-beans` routing, and each startup error.
-- **Streams lacked three proofs.** `FleetChatModelLocalTest` now shows a chunk
-  whose notify event is lost arriving by read-through, in order; a subscriber
-  getting only what it requests; and a cancel after three chunks stopping the
-  server's provider while the server still completes with a last chunk and the
-  partial answer.
-- **The Spring conventions were partly tested.** `AutoConfigurationConventionsTest`
-  adds, per feature, the back-off when its classes are absent and a user bean
-  replacing each extension point not yet covered, and enables each discovery
-  tool alone.
-- **The live-model tests failed without a key.** Both now also require
-  `OPENAI_API_KEY`, so they skip unless it is set.
-
-**Follow-ups.**
-1. Closed: the starter's and the Embabel extension's bean post-processors are now
-   static `@Bean` methods over `ObjectProvider`s, which ends Boot 4's
-   `BeanPostProcessorChecker` warnings.
-2. Closed: the Party Bus guide generator follows the annotated Party Bus, and the
-   guide is regenerated.
-3. Open: review against Spring AI Agents (November 2026) and Spring AI 2.1's
-   message parts, as section 11 notes.

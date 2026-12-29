@@ -1,7 +1,5 @@
 # Features
 
-Written for: Spring AI developers who build with agentspaces-springai.
-
 | Feature | Beans | What it gives an application |
 | --- | --- | --- |
 | F1. Fleet tools | `FleetTools` | The fleet's AgentCards as Spring AI `ToolCallback`s. Each request sees the live tool set; a `FleetToolsChangedEvent` announces changes. |

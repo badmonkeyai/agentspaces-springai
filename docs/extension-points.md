@@ -1,7 +1,5 @@
 # Extension points
 
-Written for: Spring AI developers who build with agentspaces-springai.
-
 Every decision a deployment might want to change is an interface with one
 default bean. Declaring a bean of the interface replaces the default.
 

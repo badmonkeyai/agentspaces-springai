@@ -1,6 +1,6 @@
 # agentspaces-springai
 
-**AgentSpaces for Spring AI applications**, from Bad Monkey AI. It plugs a peer-to-peer fleet into Spring AI's own extension points, so a Spring AI developer's agents take work from a shared space, call models through the fleet, and coordinate across machines while the code stays ordinary Spring AI.
+**AgentSpaces for Spring AI applications.** AgentSpaces is Bad Monkey AI's open-source peer-to-peer coordination framework for AI agents and services, and this library plugs its fleet into Spring AI's own extension points, so a Spring AI developer's agents take work from a shared space, call models through the fleet, and coordinate across machines while the code stays ordinary Spring AI.
 
 ## Quick start: build your first agent with Spring AI
 
@@ -12,12 +12,12 @@ An agent is a method. Its parameter is the work it takes, and its return value i
 <dependency>
   <groupId>ai.badmonkey.agentspaces</groupId>
   <artifactId>agentspaces-springai</artifactId>
-  <version>0.6.0</version>
+  <version>0.8.0</version>
 </dependency>
 <dependency>
   <groupId>ai.badmonkey.agentspaces</groupId>
   <artifactId>agentspaces-spring-boot-starter</artifactId>
-  <version>0.6.0</version>
+  <version>0.8.0</version>
 </dependency>
 <dependency>
   <groupId>org.springframework.ai</groupId>
@@ -114,27 +114,18 @@ The [documents](docs/README.md) add the rest: fleet tools for an orchestrator's 
 - Agents are annotated methods on beans; the space hands each one its work under a lease, and a crashed peer's work comes back.
 - Model access as a fleet service: one peer holds the key, every other peer calls `ChatClient`.
 - The fleet's agents and capabilities as Spring AI tools and over MCP.
-- Java 21, Spring Boot 4.1, Spring AI 2.1 (2.1.0-RC2 on the 0.7.0 line; 2.1.0 GA before 1.0.0).
+- Java 21, Spring Boot 4.2.0, and Spring AI 2.1.0.
 
 ## Add it to your build
 
-The library sits beside the AgentSpaces starter and a Spring AI model starter, all on Maven Central:
-
-```xml
-<dependency>
-  <groupId>ai.badmonkey.agentspaces</groupId>
-  <artifactId>agentspaces-springai</artifactId>
-  <version>0.6.0</version>
-</dependency>
-```
-
-[Getting started](docs/getting-started.md) has the BOM and the Gradle forms, and [Configuration](docs/configuration.md) lists every property.
+The library, the AgentSpaces starter and a Spring AI model starter are all on Maven Central; step 1 of the [quick start](#quick-start-build-your-first-agent-with-spring-ai) has the Maven block. [Getting started](docs/getting-started.md) has the BOM and the Gradle forms, and [Configuration](docs/configuration.md) lists every property.
 
 ## Where to read next
 
-1. **[The developer guide](https://www.badmonkey.ai/agentspaces/developer-guide.html#spring-ai)**: its Spring AI chapter covers workers, fleet tools, model access, patterns, and deployment recipes.
+1. **[The Spring AI chapter of the developer guide](https://badmonkey.ai/agentspaces/developer-guide-spring-ai.html#spring-ai)**: its Spring AI chapter covers workers, fleet tools, model access, patterns, and deployment recipes.
 2. **[The examples](examples/)**: `springai-fleet` runs a fleet of Spring AI workers, and `springai-patterns` shows the patterns one by one.
-3. **[The documents](docs/README.md)**: everything this README leaves out, one topic per document, each with the reader it is written for.
+3. **[The AgentSpaces packages map](https://badmonkey.ai/agentspaces/packages.html)**: every open package on one page, by layer and language, with its guides and repository.
+4. **[The documents](docs/README.md)**: one document per topic, from configuration to security.
 
 ## License
 

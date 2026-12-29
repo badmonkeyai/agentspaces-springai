@@ -30,7 +30,7 @@
   <description>
     Experimental. Spring AI Agent (incubating, 0.8.x) on an AgentSpaces fleet:
     fleet agents, served agents, space checkpoints with cross-replica resume,
-    interrupts to HITL desks, and A2A (srad/agentspaces-springai-agent.md).
+    interrupts to human-in-the-loop desks, and A2A.
     The only module of this project that depends on Spring AI Agent.
   </description>
 

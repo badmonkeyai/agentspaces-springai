@@ -1,7 +1,5 @@
 # Configuration
 
-Written for: Spring AI developers who build with agentspaces-springai.
-
 All properties sit under `agentspaces.springai`. The spaces that F2, F3, F4,
 F6, and F8 use must be declared under `agentspaces.groups[].spaces`; a missing one
 fails at startup with the YAML that adds it. F9 resolves the starter's vote and
